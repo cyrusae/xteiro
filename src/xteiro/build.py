@@ -50,6 +50,7 @@ p.fn { margin-left: 1em; }
 hr.fn { width: 30%; margin: 1em 0 0.5em; text-align: left; }
 div.eq, div.fig { text-align: center; margin: 0.4em 0; }
 img { max-width: 100%; }
+div.rot { page-break-before: always; page-break-after: always; margin: 0; }
 """
 
 
@@ -138,15 +139,32 @@ def _close(st):
     return "".join(f"</{t}>" for t in reversed(_tags(st)))
 
 
-def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int]:
+# Usable reading area on the X4 Pro (480x800 panel minus margins/status bar), px.
+VIEW_W, VIEW_H = 464, 730
+
+
+def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int, bool]:
+    """Crop a region from the PDF. Tables/figures that would be shrunk badly on a
+    portrait screen are rotated 90° counter-clockwise (book convention: turn the
+    device clockwise to read) and rendered at exactly the device size."""
     page = pdf[f.page]
     r = pymupdf.Rect(f.bbox) + (-3, -4, 3, 4)
     r &= page.rect
-    zoom = EQ_ZOOM
-    if r.width * zoom > FIG_MAX_W:
-        zoom = FIG_MAX_W / r.width
-    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=r, colorspace=pymupdf.csGRAY)
-    return pix.tobytes("png"), pix.width, pix.height
+    if f.kind == "equation":
+        zoom = min(EQ_ZOOM, FIG_MAX_W / r.width)
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=r, colorspace=pymupdf.csGRAY)
+        return pix.tobytes("png"), pix.width, pix.height, False
+    upright = min(VIEW_W / r.width, VIEW_H / r.height)
+    rotated = min(VIEW_W / r.height, VIEW_H / r.width)
+    # only when upright would shrink it below its printed size (tiny text) and
+    # turning it buys a real gain; column-width figures stay upright
+    rotate = upright < 1.0 and rotated > upright * 1.3
+    zoom = rotated if rotate else upright
+    m = pymupdf.Matrix(zoom, zoom)
+    if rotate:
+        m = m.prerotate(-90)  # counter-clockwise: table top faces the left edge
+    pix = page.get_pixmap(matrix=m, clip=r, colorspace=pymupdf.csGRAY)
+    return pix.tobytes("png"), pix.width, pix.height, rotate
 
 
 def chapters(doc: Doc) -> list[dict]:
@@ -220,14 +238,15 @@ def build(attachment_key: str, outdir: Path) -> Path:
                 parts.append(f'<{tag} id="{b.id}"{cls}>{inner}</{tag}>')
                 prov_blocks.append({"id": b.id, "kind": b.kind, "text": b.text, "words": word_rects(b)})
             else:
-                png, w, h = render_figure(pdf, b)
+                png, w, h, rotated = render_figure(pdf, b)
                 img = f"img/{b.id}.png"
                 files[img] = png
                 manifest.append((f"img_{b.id}", img, "image/png"))
                 alt = html.escape(b.alt or b.kind, quote=True)
-                cls = "eq" if b.kind == "equation" else "fig"
+                cls = "eq" if b.kind == "equation" else ("fig rot" if rotated else "fig")
                 parts.append(f'<div class="{cls}" id="{b.id}"><img src="{img}" alt="{alt}" width="{w}" height="{h}"/></div>')
-                prov_blocks.append({"id": b.id, "kind": b.kind, "alt": b.alt, "page": b.page, "bbox": [round(v, 1) for v in b.bbox]})
+                prov_blocks.append({"id": b.id, "kind": b.kind, "alt": b.alt, "page": b.page,
+                                    "bbox": [round(v, 1) for v in b.bbox], "rotated": rotated})
         files[name] = xhtml(ch["title"], "\n".join(parts), lang).encode()
         offs = visible_offsets(files[name])
         for pb in prov_blocks:
