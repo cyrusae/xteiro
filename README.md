@@ -29,10 +29,27 @@ Highlights come off the device as **text plus a coarse location**, not coordinat
 
 The EPUB should carry anchors (block id → PDF page and bbox) so the search space stays small, and a highlight shouldn't depend on global fuzzy matching.
 
+## Firmware findings: CrossNext (`manuelx900/CrossNext`, branch `xteink`, read 2026-11-23)
+
+- **`My Clippings.txt`**: built in `src/clippings/ClippingsManager.cpp`. Each entry looks like this:
+  ```
+  <title> (<author>)
+  - Your Highlight on Page N | <chapter title> | Added on Weekday, Month D, YYYY, HH:MM AM
+
+  <text, truncated to 2000 bytes>
+  ==========
+  ```
+  "Page" means the page in the current layout, so it changes with font settings and is useless for anchoring. The file is append-only: deleting a highlight on the device doesn't remove it from this file.
+- **Structured store**: `/.crosspoint/clippings/epub_<path-hash>.bin`. Each record has the spine index plus `startOffset`/`endOffset`, which are Unicode-codepoint offsets into the chapter's visible text, end exclusive. These stay the same when you change fonts. Format documented in `docs/file-formats.md` § "Clipping store".
+- **Clipping sync**: `src/clippings/ClippingSync.cpp`. It uses `GET`/`PUT {kosync-base-url}/api/v1/clippings/<documentHash>` and expects `sync_version: 2` from the server. Items carry `id, spine, start_offset, end_offset, chapter, text, created_at, deleted, revision`. **A small self-hosted sync server could receive highlights over Wi-Fi with exact offsets**, so we wouldn't need to fuzzy-match or touch the SD card.
+- Limits: 256 clippings per book on ESP32-C3 (1024 on S3), 4 KiB of text per clipping, and a selection spans at most 3 pages of the same chapter and 240 words.
+- **Math**: there's no MathML or SVG text rendering, only an `ImageBlock` type. Math has to be images. In return, highlights carry codepoint offsets, so **alt text and the exact characters in the XHTML matter** for anchoring.
+- **Emulator**: a WASM build of the whole firmware (`src`, `lib`, `platformio.sim.ini`). `site/assets/emulator.js` can write files into its in-memory file system (`options.files`), and `Module.FS.readFile` can read them back. So we should be able to load an EPUB, highlight, and read out `My Clippings.txt` or the `.bin` store headlessly.
+
 ## Open questions
 
-- [ ] Exact `My Clippings.txt` format in CrossPoint forks: what "location" means (page? percent? chapter + offset?), and how the title/author line is built.
-- [ ] Math on the device: does the firmware render MathML or SVG at all? If not, math has to be bitmaps anyway, so put the LaTeX source in the alt text and size the images for the 480×800 panel.
+- [ ] How `documentHash` is computed for clipping sync (KOReader-style partial MD5 of the file?). Rebuilding an EPUB would then change its hash.
+- [ ] Do "chapter visible text" offsets count whitespace, image alt text, or footnotes? Test in the emulator.
 - [ ] Which EPUB/CSS subset the firmware supports (fonts, tables, images, footnotes).
 - [ ] Zotero write path: local connector vs Web API vs plugin, for creating annotations.
 - [ ] Mistral OCR cost per page vs a free local route (marker / docling / MinerU) for born-digital PDFs.
