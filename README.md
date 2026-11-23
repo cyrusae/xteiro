@@ -53,3 +53,15 @@ The EPUB should carry anchors (block id → PDF page and bbox) so the search spa
 - [ ] Which EPUB/CSS subset the firmware supports (fonts, tables, images, footnotes).
 - [ ] Zotero write path: local connector vs Web API vs plugin, for creating annotations.
 - [ ] Mistral OCR cost per page vs a free local route (marker / docling / MinerU) for born-digital PDFs.
+
+## Wi-Fi highlight sync
+
+`uv run python -m xteiro.syncserver --apply` runs a small CrossPoint-Sync-compatible
+server (KOSync progress + `/api/v1/clippings`) on port 8722. On the X4: KOReader/CrossPoint
+Sync → server URL `http://<this-mac>.local:8722`, server type **Other**, match method
+**Binary**, **Sync Clippings** on; then *Sync Progress* from the reader menu uploads the
+book's highlights, which are mapped through `cache/<key>/provenance.json` and created in
+Zotero (tag `xteink`). Credentials come from `XTEIRO_SYNC_USER` / `XTEIRO_SYNC_PASSWORD`
+in `.env` (any accepted if unset). Re-syncs are idempotent (ledger + matching existing
+highlights by page and text). Device-side deletions are recorded but not propagated.
+Verified end to end in the simulator (`SIM_KOSYNC=http://127.0.0.1:8722 tools/simrun.sh …`).

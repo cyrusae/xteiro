@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import html
 import io
 import json
@@ -102,6 +103,19 @@ def visible_offsets(xhtml_bytes: bytes) -> dict[str, tuple[int, int]]:
     p.StartElementHandler, p.EndElementHandler, p.CharacterDataHandler = start, end, chars
     p.Parse(xhtml_bytes, True)
     return {k: (v[0], v[1]) for k, v in spans.items()}
+
+
+def koreader_partial_md5(path: Path) -> str:
+    """KOReader/CrossNext 'binary' document id: MD5 over 1 KiB chunks at offsets
+    0 and 1024 << 2i for i = 0..10 (lib/KOReaderSync/KOReaderDocumentId.cpp)."""
+    data = path.read_bytes()
+    md5 = hashlib.md5()
+    for i in range(-1, 11):
+        off = 0 if i < 0 else 1024 << (2 * i)
+        if off >= len(data):
+            continue
+        md5.update(data[off : off + 1024])
+    return md5.hexdigest()
 
 
 def unsupported(text: str) -> set[str]:
@@ -341,6 +355,8 @@ def build(attachment_key: str, outdir: Path) -> Path:
     epub.write_bytes(buf.getvalue())
 
     prov = {
+        "koreader_hash": koreader_partial_md5(epub),
+        "filename_hash": hashlib.md5(epub.name.encode()).hexdigest(),
         "zotero_item": item.key,
         "zotero_attachment": item.attachment_key,
         "pdf": str(item.pdf),
