@@ -43,7 +43,7 @@ body { margin: 0; }
 h1 { font-size: 1.4em; text-align: center; margin: 0.5em 0; }
 h2 { font-size: 1.2em; margin: 1em 0 0.3em; }
 h3 { font-size: 1.05em; margin: 0.8em 0 0.2em; }
-p { margin: 0 0 0.6em; text-align: justify; }
+p { margin: 0 0 0.6em; }  /* alignment left to the reader setting (Left suits monospace) */
 p.meta { text-align: center; font-style: italic; margin: 0; }
 p.fn, p.cap { font-size: 0.85em; }
 p.fn { margin-left: 1em; }
