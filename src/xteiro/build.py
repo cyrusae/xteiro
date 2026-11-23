@@ -52,6 +52,56 @@ img { max-width: 100%; }
 """
 
 
+NON_VISIBLE = {"head", "style", "script", "title", "rp"}
+
+
+def visible_offsets(xhtml_bytes: bytes) -> dict[str, tuple[int, int]]:
+    """Mirror CrossNext's ChapterHtmlSlimParser offset accounting: every codepoint
+    of XML character data inside <body>, outside head/style/script/title/rp,
+    counts (whitespace between tags included; image alt text does not).
+    Returns {element id: (start, end)} in chapter codepoints."""
+    from xml.parsers import expat
+
+    pos = 0
+    in_body = False
+    hidden = 0
+    stack: list[str | None] = []
+    spans: dict[str, list[int]] = {}
+
+    def start(name, attrs):
+        nonlocal in_body, hidden
+        local = name.rsplit(" ", 1)[-1]
+        if local == "body":
+            in_body = True
+        if in_body and (hidden or local in NON_VISIBLE):
+            hidden += 1
+        eid = attrs.get("id")
+        stack.append(eid)
+        if eid:
+            spans[eid] = [pos, pos]
+
+    def end(name):
+        nonlocal in_body, hidden
+        local = name.rsplit(" ", 1)[-1]
+        eid = stack.pop()
+        if eid:
+            spans[eid][1] = pos
+        if hidden:
+            hidden -= 1
+        if local == "body":
+            in_body = False
+
+    def chars(data):
+        nonlocal pos
+        if in_body and not hidden:
+            pos += len(data)  # Python str length == codepoints
+
+    p = expat.ParserCreate(namespace_separator=" ")
+    p.StartElementHandler, p.EndElementHandler, p.CharacterDataHandler = start, end, chars
+    p.Parse(xhtml_bytes, True)
+    return {k: (v[0], v[1]) for k, v in spans.items()}
+
+
 def unsupported(text: str) -> set[str]:
     return {c for c in text if not any(a <= ord(c) <= b for a, b in BUILTIN_RANGES)}
 
@@ -102,9 +152,9 @@ def chapters(doc: Doc) -> list[dict]:
     """Split into spine chapters at h1/h2 headings."""
     chs: list[dict] = [{"title": "Front matter", "blocks": []}]
     for b in doc.blocks:
-        if isinstance(b, Para) and b.kind in ("h1", "h2") and chs[-1]["blocks"] and not (
-            b.kind == "h1" and len(chs) == 1
-        ):
+        seen_body = any(isinstance(x, Para) and x.kind == "body" and len(x.text) > 200
+                        for c in chs for x in c["blocks"])
+        if isinstance(b, Para) and b.kind in ("h1", "h2") and chs[-1]["blocks"] and seen_body:
             chs.append({"title": b.text, "blocks": []})
         if isinstance(b, Para) and b.kind == "h1" and len(chs) == 1:
             chs[0]["title"] = b.text
@@ -173,12 +223,18 @@ def build(attachment_key: str, outdir: Path) -> Path:
                 parts.append(f'<div class="{cls}" id="{b.id}"><img src="{img}" alt="{alt}" width="{w}" height="{h}"/></div>')
                 prov_blocks.append({"id": b.id, "kind": b.kind, "alt": b.alt, "page": b.page, "bbox": [round(v, 1) for v in b.bbox]})
         files[name] = xhtml(ch["title"], "\n".join(parts), lang).encode()
+        offs = visible_offsets(files[name])
+        for pb in prov_blocks:
+            if pb["id"] in offs:
+                pb["off"], pb["end"] = offs[pb["id"]]
+                if "text" in pb:
+                    assert pb["end"] - pb["off"] == len(pb["text"]), (pb["id"], pb["end"] - pb["off"], len(pb["text"]))
         manifest.append((f"ch{ci:02d}", name, "application/xhtml+xml"))
         spine.append(f"ch{ci:02d}")
         prov_chapters.append({"spine_index": len(spine) - 1, "href": name, "title": ch["title"], "blocks": prov_blocks})
 
     # Navigation (EPUB3 nav + EPUB2 ncx for older readers).
-    nav_items = "\n".join(
+    nav_items = '<li><a href="title.xhtml">Title page</a></li>\n' + "\n".join(
         f'<li><a href="{c["href"]}">{html.escape(c["title"])}</a></li>' for c in prov_chapters
     )
     files["nav.xhtml"] = xhtml(

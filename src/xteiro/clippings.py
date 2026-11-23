@@ -1,0 +1,158 @@
+"""Read CrossNext highlights and map them back to PDF positions.
+
+Two sources:
+  * the structured store /.crosspoint/clippings/epub_<hash>.bin (exact chapter
+    codepoint offsets; preferred)
+  * My Clippings.txt (Kindle format; text only, used as a fallback/cross-check)
+
+Usage:
+  uv run python -m xteiro.clippings <sd_root>            # dry run: show mapping
+  uv run python -m xteiro.clippings <sd_root> --apply    # create Zotero highlights
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pymupdf
+
+CACHE = Path(__file__).resolve().parents[2] / "cache"
+TITLE_MAX = 48  # CLIPPING_CHAPTER_TITLE_MAX in src/ClippingStore.h
+
+
+@dataclass
+class Clip:
+    spine: int
+    start: int  # chapter codepoint offset (inclusive)
+    end: int  # exclusive
+    timestamp: int
+    id: str
+    chapter: str
+    text: str
+
+
+@dataclass
+class Store:
+    version: int
+    title: str
+    author: str
+    path: str
+    clips: list[Clip]
+
+
+def _read_store(data: bytes) -> Store:
+    """Parse ClippingStore v4 (src/ClippingStore.cpp saveToFile)."""
+    pos = 0
+
+    def take(fmt: str):
+        nonlocal pos
+        v = struct.unpack_from("<" + fmt, data, pos)
+        pos += struct.calcsize("<" + fmt)
+        return v if len(v) > 1 else v[0]
+
+    def string() -> str:
+        nonlocal pos
+        n = take("I")
+        s = data[pos : pos + n].decode("utf-8", "replace")
+        pos += n
+        return s
+
+    version = take("B")
+    if version != 4:
+        raise ValueError(f"unsupported clipping store version {version}")
+    count = take("H")
+    title, author, path = string(), string(), string()
+    clips = []
+    for _ in range(count):
+        spine, _sp, _ep, _pc, _sw, _ew, _wc, _para = take("8H")
+        ts, _layout, start, end = take("4I")
+        _rev = take("Q")
+        _pending = take("B")
+        cid = data[pos : pos + 65].split(b"\0", 1)[0].decode()
+        pos += 65
+        chapter = data[pos : pos + TITLE_MAX].split(b"\0", 1)[0].decode("utf-8", "replace")
+        pos += TITLE_MAX
+        tlen = take("H")
+        text = data[pos : pos + tlen].decode("utf-8", "replace")
+        pos += tlen
+        clips.append(Clip(spine, start, end, ts, cid, chapter, text))
+    return Store(version, title, author, path, clips)
+
+
+def load_stores(sd: Path) -> list[Store]:
+    return [_read_store(p.read_bytes()) for p in sorted((sd / ".crosspoint" / "clippings").glob("epub_*.bin"))]
+
+
+def find_provenance(store: Store) -> dict | None:
+    for p in CACHE.glob("*/provenance.json"):
+        prov = json.loads(p.read_text())
+        if Path(prov["epub"]).stem == Path(store.path).stem or prov["clipping_header"].startswith(store.title):
+            return prov
+    return None
+
+
+def map_clip(prov: dict, clip: Clip) -> list[dict]:
+    """Return one highlight per PDF page: {page, rects, text}."""
+    ch = next(c for c in prov["chapters"] if c["spine_index"] == clip.spine)
+    by_page: dict[int, dict] = {}
+    for b in ch["blocks"]:
+        if "words" not in b or b["end"] <= clip.start or b["off"] >= clip.end:
+            continue
+        lo, hi = clip.start - b["off"], clip.end - b["off"]
+        for w in b["words"]:
+            if w["e"] <= lo or w["s"] >= hi:
+                continue
+            for pg, *r in w["r"]:
+                by_page.setdefault(pg, {"page": pg, "rects": []})["rects"].append(r)
+    return [by_page[k] for k in sorted(by_page)]
+
+
+def pdf_text(pdf: pymupdf.Document, page: int, rects: list[list[float]]) -> str:
+    """Text of the PDF text layer under the given word rects, in order."""
+    words = pdf[page].get_text("words")
+    out = []
+    for r in rects:
+        R = pymupdf.Rect(r)
+        out += [w[4] for w in words if pymupdf.Rect(w[:4]).intersects(R)
+                and (pymupdf.Rect(w[:4]) & R).get_area() > 0.5 * pymupdf.Rect(w[:4]).get_area()]
+    # de-duplicate consecutive repeats (a word split into several rects)
+    dedup = [w for i, w in enumerate(out) if i == 0 or w != out[i - 1]]
+    return " ".join(dedup)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("sd", type=Path)
+    ap.add_argument("--apply", action="store_true", help="create the highlights in Zotero")
+    a = ap.parse_args()
+
+    for store in load_stores(a.sd):
+        prov = find_provenance(store)
+        if not prov:
+            print(f"skip (no provenance): {store.title}")
+            continue
+        pdf = pymupdf.open(prov["pdf"])
+        print(f"{store.title}  →  Zotero {prov['zotero_item']} / {prov['zotero_attachment']}")
+        for clip in store.clips:
+            hl = map_clip(prov, clip)
+            print(f"  [{clip.spine}:{clip.start}-{clip.end}] {clip.text[:70]!r}")
+            for h in hl:
+                h["text"] = pdf_text(pdf, h["page"], h["rects"])
+                print(f"      PDF p{h['page'] + 1}: {len(h['rects'])} rects  {h['text'][:70]!r}")
+                if a.apply:
+                    cmd = ["zotero-cli", "annotations", "create", "--attachment-key", prov["zotero_attachment"],
+                           "--page", str(h["page"] + 1), "--text", h["text"], "--tags", "xteink"]
+                    r = subprocess.run(cmd, capture_output=True, text=True)
+                    print("      →", (r.stdout or r.stderr).strip().splitlines()[-1:] or r.returncode)
+    if not a.apply:
+        print("(dry run; pass --apply to write to Zotero)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

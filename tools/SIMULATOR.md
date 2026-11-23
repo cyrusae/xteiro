@@ -1,0 +1,20 @@
+# Running CrossNext's desktop simulator headlessly
+
+Built from https://github.com/manuelx900/CrossNext (branch `xteink`, commit cff0f52) with
+`uvx --from platformio pio run -e simulator_x4_pro` on macOS (needs `brew install sdl2`).
+Three local patches were needed:
+
+1. `src/apps_local/{words,carnivoro}/*Activity.cpp`: the `static_assert(sizeof(...) <= 16 * 1024)`
+   workspace checks fail on 64-bit hosts; relaxed to `4 * 16 * 1024`.
+2. Simulator HAL (`.pio/libdeps/simulator_x4_pro/simulator/src/HalMemory.{h,cpp}`) lacks
+   `HalMemory::reallocatePsram`; added it as `heap_caps_realloc(buffer, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)`.
+3. `HalGPIO.cpp`: scripted `SWIPE` only sent down/up, so selection handles could not be dragged.
+   Added a `TouchMove` synthetic action and interpolated moves every 40 ms during a swipe.
+
+Environment: `CROSSPOINT_SIM_SD=<dir>` (SD card root), `CROSSPOINT_SIM_HIDDEN=1`,
+`CROSSPOINT_SIM_INPUT_SCRIPT='ms:KEY;ms:TAP:x,y[,hold];ms:SWIPE:x1,y1,x2,y2,dur;ms:QUIT'`,
+`CROSSPOINT_SIM_SCREENSHOTS='ms:/path.bmp;...'`. Coordinates are logical 480×800; screenshots are 2×.
+
+Making a highlight (touch, X4 Pro): `TAP:x,y,900` long-presses a word; drag the end handle
+(≈30 px below the word) with a slow `SWIPE`; then tap **Save quote** in the toolbar above the selection.
+Results land in `<sd>/My Clippings.txt` and `<sd>/.crosspoint/clippings/epub_<hash>.bin`.
