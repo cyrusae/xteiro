@@ -47,6 +47,7 @@ p { margin: 0 0 0.6em; text-align: justify; }
 p.meta { text-align: center; font-style: italic; margin: 0; }
 p.fn, p.cap { font-size: 0.85em; }
 p.fn { margin-left: 1em; }
+hr.fn { width: 30%; margin: 1em 0 0.5em; text-align: left; }
 div.eq, div.fig { text-align: center; margin: 0.4em 0; }
 img { max-width: 100%; }
 """
@@ -202,7 +203,12 @@ def build(attachment_key: str, outdir: Path) -> Path:
         name = f"ch{ci:02d}.xhtml"
         parts: list[str] = []
         prov_blocks = []
-        for b in ch["blocks"]:
+        # footnotes go to the end of the chapter so they don't interrupt the text
+        blocks = [b for b in ch["blocks"] if not (isinstance(b, Para) and b.kind == "footnote")]
+        notes = [b for b in ch["blocks"] if isinstance(b, Para) and b.kind == "footnote"]
+        for b in blocks + notes:
+            if notes and b is notes[0]:
+                parts.append('<hr class="fn"/>')
             if isinstance(b, Para):
                 if b.kind == "h1" and ci == 1:
                     continue  # already on the title page

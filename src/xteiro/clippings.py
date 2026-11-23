@@ -13,7 +13,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import struct
 import subprocess
 import sys
@@ -113,6 +115,26 @@ def map_clip(prov: dict, clip: Clip) -> list[dict]:
     return [by_page[k] for k in sorted(by_page)]
 
 
+def _norm(t: str) -> str:
+    return "".join(ch for ch in t.lower() if ch.isalnum())
+
+
+def verify(prov: dict, clip: Clip) -> bool:
+    """Does this provenance (i.e. this EPUB build) contain the clip's text at its offsets?"""
+    ch = next((c for c in prov["chapters"] if c["spine_index"] == clip.spine), None)
+    if ch is None:
+        return False
+    got = []
+    for b in ch["blocks"]:
+        if "text" in b and b["end"] > clip.start and b["off"] < clip.end:
+            got.append(b["text"][max(0, clip.start - b["off"]) : clip.end - b["off"]])
+    return _norm(" ".join(got)) == _norm(clip.text)
+
+
+def clip_key(clip: Clip) -> str:
+    return f"{clip.spine}:{clip.start}-{clip.end}:{hashlib.sha1(clip.text.encode()).hexdigest()[:8]}"
+
+
 def pdf_text(pdf: pymupdf.Document, page: int, rects: list[list[float]]) -> str:
     """Text of the PDF text layer under the given word rects, in order."""
     words = pdf[page].get_text("words")
@@ -138,18 +160,37 @@ def main() -> None:
             print(f"skip (no provenance): {store.title}")
             continue
         pdf = pymupdf.open(prov["pdf"])
+        ledger_path = CACHE / prov["zotero_attachment"] / "imported.json"
+        ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {}
         print(f"{store.title}  →  Zotero {prov['zotero_item']} / {prov['zotero_attachment']}")
         for clip in store.clips:
-            hl = map_clip(prov, clip)
+            key = clip_key(clip)
             print(f"  [{clip.spine}:{clip.start}-{clip.end}] {clip.text[:70]!r}")
-            for h in hl:
+            if key in ledger:
+                print(f"      already imported → {', '.join(ledger[key]['annotations'])}")
+                continue
+            if not verify(prov, clip):
+                print("      SKIP: text at these offsets differs (EPUB on device is from another build?)")
+                continue
+            made = []
+            for h in map_clip(prov, clip):
                 h["text"] = pdf_text(pdf, h["page"], h["rects"])
                 print(f"      PDF p{h['page'] + 1}: {len(h['rects'])} rects  {h['text'][:70]!r}")
                 if a.apply:
-                    cmd = ["zotero-cli", "annotations", "create", "--attachment-key", prov["zotero_attachment"],
-                           "--page", str(h["page"] + 1), "--text", h["text"], "--tags", "xteink"]
+                    cmd = ["zotero-cli", "--json", "annotations", "create", "--attachment-key",
+                           prov["zotero_attachment"], "--page", str(h["page"] + 1), "--text", h["text"],
+                           "--tags", "xteink"]
                     r = subprocess.run(cmd, capture_output=True, text=True)
-                    print("      →", (r.stdout or r.stderr).strip().splitlines()[-1:] or r.returncode)
+                    m = re.search(r"Annotation Key:\W*([A-Z0-9]{8})", r.stdout)
+                    ak = m.group(1) if r.returncode == 0 and m else None
+                    if not ak:
+                        print(f"      FAILED: {(r.stdout or r.stderr).strip()[:300]}")
+                        continue
+                    print(f"      → created {ak}")
+                    made.append(ak)
+            if made:
+                ledger[key] = {"annotations": made, "text": clip.text, "chapter": clip.chapter}
+                ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=1))
     if not a.apply:
         print("(dry run; pass --apply to write to Zotero)", file=sys.stderr)
 

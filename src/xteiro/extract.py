@@ -80,8 +80,13 @@ def _line_chars(spans: list[dict], page: int) -> list[Char]:
     main_size, baseline = main["size"], main["origin"][1]
     out: list[Char] = []
     prev_x1 = None
+    accents: list[Char] = []
     for sp in spans:
         if not sp["chars"]:
+            continue
+        if all(c["c"] in SPACING_ACCENTS or c["c"].isspace() for c in sp["chars"]):
+            # TeX places accents as separate glyphs; fold them in after spacing
+            accents += [Char(c["c"], page, tuple(c["bbox"])) for c in sp["chars"] if not c["c"].isspace()]
             continue
         st = _style(sp, main_size, baseline)
         x0 = sp["chars"][0]["bbox"][0]
@@ -96,7 +101,7 @@ def _line_chars(spans: list[dict], page: int) -> list[Char]:
         for c in sp["chars"]:
             out.append(Char(c["c"], page, tuple(c["bbox"]), st))
         prev_x1 = sp["chars"][-1]["bbox"][2]
-    return _normalize(out)
+    return _normalize(out, accents)
 
 
 # Spacing accents that TeX places as separate glyphs over/next to a letter.
@@ -108,36 +113,29 @@ SPACING_ACCENTS = {
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"}
 
 
-def _normalize(chars: list[Char]) -> list[Char]:
+def _normalize(chars: list[Char], accents: list[Char] = ()) -> list[Char]:
     """Expand ligatures; fold TeX spacing accents into the letter they sit on."""
     out: list[Char] = []
     for ch in chars:
         if ch.c in LIGATURES:
             out.extend(Char(x, ch.page, ch.bbox, ch.style) for x in LIGATURES[ch.c])
+        elif ch.c in SPACING_ACCENTS and ch.bbox:
+            accents = [*accents, ch]  # accent inside a text span
         else:
             out.append(ch)
-    i = 0
-    while i < len(out):
-        ch = out[i]
-        if ch.c in SPACING_ACCENTS and ch.bbox:
-            cx = (ch.bbox[0] + ch.bbox[2]) / 2
-            # nearest letter whose box contains the accent's centre, skipping spaces
-            cands = [j for j in (i + 1, i + 2, i - 1, i - 2) if 0 <= j < len(out)]
-            hits = [j for j in cands if out[j].bbox and out[j].c.isalpha()
-                    and out[j].bbox[0] - 1 <= cx <= out[j].bbox[2] + 1]
-            tgt = min(hits, key=lambda j: abs(cx - (out[j].bbox[0] + out[j].bbox[2]) / 2)) if hits else None
-            if tgt is not None:
-                out[tgt].c = unicodedata.normalize("NFC", out[tgt].c + SPACING_ACCENTS[ch.c])
-                del out[i]
-                # drop a space the accent left between letters ("Mrksiˇ c")
-                for j in (i - 1, i):
-                    if 0 <= j < len(out) and out[j].c == " " and out[j].bbox is None:
-                        if 0 < j < len(out) - 1 and out[j - 1].c.isalpha() and out[j + 1].c.isalpha():
-                            del out[j]
-                            break
-                continue
-        i += 1
-    return out
+    for acc in accents:
+        cx = (acc.bbox[0] + acc.bbox[2]) / 2
+        hits = [j for j, o in enumerate(out) if o.bbox and o.c.isalpha() and o.bbox[0] - 1 <= cx <= o.bbox[2] + 1]
+        if hits:
+            j = min(hits, key=lambda j: abs(cx - (out[j].bbox[0] + out[j].bbox[2]) / 2))
+            out[j].c = unicodedata.normalize("NFC", out[j].c + SPACING_ACCENTS[acc.c])
+        else:
+            out.append(acc)  # keep unexplained glyphs rather than lose text
+    # a synthesized space between two letters of one word is an accent artefact
+    return [c for k, c in enumerate(out)
+            if not (c.c == " " and c.bbox is None and 0 < k < len(out) - 1
+                    and out[k - 1].c.isalpha() and out[k + 1].c.isalpha()
+                    and out[k + 1].bbox and out[k - 1].bbox and out[k + 1].bbox[0] - out[k - 1].bbox[2] < 1.0)]
 
 
 def _join(a: list[Char], b: list[Char]) -> list[Char]:
@@ -147,8 +145,59 @@ def _join(a: list[Char], b: list[Char]) -> list[Char]:
     if not b:
         return a
     if len(a) >= 2 and a[-1].c in "-­" and a[-2].c.isalpha() and b[0].c.islower():
+        head = _word_before(a[:-1])
+        tail = _word_after(b)
+        if a[-1].c == "-" and _keep_hyphen(head, tail):
+            return a + b  # real compound: "cross-|lingual"
         return a[:-1] + b
     return a + [Char(" ", None, None)] + b
+
+
+# Hyphenated compounds seen mid-line in the current document (set by extract()).
+_DOC_COMPOUNDS: set[str] = set()
+_WORDS: set[str] | None = None
+
+
+def _wordlist() -> set[str]:
+    global _WORDS
+    if _WORDS is None:
+        try:
+            _WORDS = {w.strip().lower() for w in open("/usr/share/dict/words")}
+        except OSError:
+            _WORDS = set()
+    return _WORDS
+
+
+def _word_before(chars: list[Char]) -> str:
+    k = len(chars)
+    while k > 0 and (chars[k - 1].c.isalpha() or chars[k - 1].c == "-"):
+        k -= 1
+    return "".join(c.c for c in chars[k:])
+
+
+def _word_after(chars: list[Char]) -> str:
+    k = 0
+    while k < len(chars) and chars[k].c.isalpha():
+        k += 1
+    return "".join(c.c for c in chars[:k])
+
+
+def _keep_hyphen(head: str, tail: str) -> bool:
+    """Is 'head-' + 'tail' at a line break a real compound rather than a split word?"""
+    h, t = head.lower(), tail.lower()
+    if f"{h}-{t}" in _DOC_COMPOUNDS:
+        return True
+    if f"{h}{t}" in _DOC_COMPOUNDS:
+        return False
+    words = _wordlist()
+    joined = (h + t).rstrip("s")
+    if not words or (h + t) in words or joined in words:
+        return False
+    # inflectional/derivational tails are word splits ("embed-ding", "differ-ing")
+    if re.fullmatch(r"(d|r|t|n|m|s)?(ing|ed|er|ers|ion|ions|ment|ments|ness|ity|ities|ly|ally|able|ible|ive|ous|ings)", t):
+        return False
+    last = h.rsplit("-", 1)[-1]
+    return len(last) > 2 and last in words and (t in words or t.rstrip("s") in words)
 
 
 def _inside(inner, outer, slack=2.0) -> bool:
@@ -286,6 +335,13 @@ def extract(pdf_path: str) -> Doc:
                     size_count[round(s["size"])] = size_count.get(round(s["size"]), 0) + len(s["text"])
     body_size = float(max(size_count, key=size_count.get))
 
+    # Compounds written with a hyphen mid-line ("cross-lingual") and unhyphenated
+    # words, to arbitrate hyphens at line breaks.
+    _DOC_COMPOUNDS.clear()
+    for page in doc:
+        for line in page.get_text("text").splitlines():
+            _DOC_COMPOUNDS.update(m.lower() for m in re.findall(r"[A-Za-z]+-[A-Za-z]+(?=\W)", line))
+
     out: list[Para | Figure] = []
     cur: Para | None = None
     pending: list[Para | Figure] = []  # footnotes/captions/tables seen mid-paragraph
@@ -411,6 +467,7 @@ def extract(pdf_path: str) -> Doc:
     flush()
     out = _merge_equations(out)
     out = _rejoin_split_paragraphs(out)
+    out = _rejoin_footnotes(out)
 
     np = nf = 0
     for blk in out:
@@ -487,6 +544,25 @@ def _rejoin_split_paragraphs(blocks: list) -> list:
                     if t and (t[-1] not in ".!?:" or t.endswith("-")):
                         prev.chars = _join(prev.chars, b.chars)
                         continue
+        out.append(b)
+    return out
+
+
+def _rejoin_footnotes(blocks: list) -> list:
+    """A footnote cut by a column/page break continues in the next footnote
+    that starts lowercase."""
+    out: list = []
+    last_fn: Para | None = None
+    for b in blocks:
+        if isinstance(b, Para) and b.kind == "footnote":
+            t = b.text.lstrip()
+            marked = any(b.chars) and "sup" in b.chars[0].style
+            if last_fn is not None and not marked and (
+                t[:1].islower() or t[:1].isdigit() or last_fn.text.rstrip()[-1:] not in ".!?)"
+            ):
+                last_fn.chars = _join(last_fn.chars, b.chars)
+                continue
+            last_fn = b
         out.append(b)
     return out
 
