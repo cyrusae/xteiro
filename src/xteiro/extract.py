@@ -1,0 +1,521 @@
+"""Turn a born-digital PDF into a structured document that keeps provenance.
+
+Every character of body text keeps the page and bbox it came from, so a
+highlight that comes back from the device (chapter + codepoint offsets + text)
+can be mapped to exact PDF rectangles for a Zotero annotation.
+
+Regions that can't be text on the device (display equations, tables, figures)
+are rendered from the PDF as images; their extracted text is kept as alt text.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+import pymupdf
+
+BOLD_RE = re.compile(r"Medi|Bold|Semibold|CMBX|Black", re.I)
+ITAL_RE = re.compile(r"Ital|Oblique|CMMI|CMTI", re.I)
+MATH_RE = re.compile(r"^(CM(MI|SY|EX|R|BX|MIB)\d|MSBM|MSAM|rsfs|eufm|stmary)", re.I)
+CAPTION_RE = re.compile(r"^(Table|Figure|Fig\.|Algorithm)\s+\d+[:.]")
+EQNUM_RE = re.compile(r"\(\d+[a-z]?\)\s*$")
+
+
+@dataclass
+class Char:
+    c: str
+    page: int | None  # None for synthesized spaces
+    bbox: tuple[float, float, float, float] | None
+    style: str = ""  # combination of "i", "b", "sub", "sup"
+
+
+@dataclass
+class Para:
+    kind: str  # "body" | "h1" | "h2" | "h3" | "footnote" | "caption"
+    chars: list[Char] = field(default_factory=list)
+    id: str = ""
+
+    @property
+    def text(self) -> str:
+        return "".join(ch.c for ch in self.chars)
+
+
+@dataclass
+class Figure:
+    kind: str  # "equation" | "table" | "figure"
+    page: int
+    bbox: tuple[float, float, float, float]
+    alt: str
+    id: str = ""
+
+
+@dataclass
+class Doc:
+    blocks: list[Para | Figure]
+    body_size: float
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _style(span: dict, main_size: float, baseline: float) -> str:
+    s = []
+    if ITAL_RE.search(span["font"]) or span["flags"] & 2:
+        s.append("i")
+    if BOLD_RE.search(span["font"]) or span["flags"] & 16:
+        s.append("b")
+    if span["size"] < main_size * 0.85:
+        oy = span["origin"][1]
+        if oy < baseline - 1:
+            s.append("sup")
+        elif oy > baseline + 1:
+            s.append("sub")
+    return " ".join(s)
+
+
+def _line_chars(spans: list[dict], page: int) -> list[Char]:
+    main = max(spans, key=lambda s: (round(s["size"]), sum(not c["c"].isspace() for c in s["chars"])))
+    main_size, baseline = main["size"], main["origin"][1]
+    out: list[Char] = []
+    prev_x1 = None
+    for sp in spans:
+        if not sp["chars"]:
+            continue
+        st = _style(sp, main_size, baseline)
+        x0 = sp["chars"][0]["bbox"][0]
+        if (
+            prev_x1 is not None
+            and x0 - prev_x1 > 0.2 * main_size
+            and out
+            and out[-1].c != " "
+            and sp["chars"][0]["c"] != " "
+        ):
+            out.append(Char(" ", None, None))
+        for c in sp["chars"]:
+            out.append(Char(c["c"], page, tuple(c["bbox"]), st))
+        prev_x1 = sp["chars"][-1]["bbox"][2]
+    return _normalize(out)
+
+
+# Spacing accents that TeX places as separate glyphs over/next to a letter.
+SPACING_ACCENTS = {
+    "\u02c7": "\u030c", "\u00b4": "\u0301", "`": "\u0300", "\u00a8": "\u0308",
+    "\u02c6": "\u0302", "\u02dc": "\u0303", "\u00af": "\u0304", "\u02d8": "\u0306",
+    "\u02d9": "\u0307", "\u00b8": "\u0327", "\u02db": "\u0328", "\u02da": "\u030a",
+}
+LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"}
+
+
+def _normalize(chars: list[Char]) -> list[Char]:
+    """Expand ligatures; fold TeX spacing accents into the letter they sit on."""
+    out: list[Char] = []
+    for ch in chars:
+        if ch.c in LIGATURES:
+            out.extend(Char(x, ch.page, ch.bbox, ch.style) for x in LIGATURES[ch.c])
+        else:
+            out.append(ch)
+    i = 0
+    while i < len(out):
+        ch = out[i]
+        if ch.c in SPACING_ACCENTS and ch.bbox:
+            cx = (ch.bbox[0] + ch.bbox[2]) / 2
+            # nearest letter whose box contains the accent's centre, skipping spaces
+            cands = [j for j in (i + 1, i + 2, i - 1, i - 2) if 0 <= j < len(out)]
+            hits = [j for j in cands if out[j].bbox and out[j].c.isalpha()
+                    and out[j].bbox[0] - 1 <= cx <= out[j].bbox[2] + 1]
+            tgt = min(hits, key=lambda j: abs(cx - (out[j].bbox[0] + out[j].bbox[2]) / 2)) if hits else None
+            if tgt is not None:
+                out[tgt].c = unicodedata.normalize("NFC", out[tgt].c + SPACING_ACCENTS[ch.c])
+                del out[i]
+                # drop a space the accent left between letters ("Mrksiˇ c")
+                for j in (i - 1, i):
+                    if 0 <= j < len(out) and out[j].c == " " and out[j].bbox is None:
+                        if 0 < j < len(out) - 1 and out[j - 1].c.isalpha() and out[j + 1].c.isalpha():
+                            del out[j]
+                            break
+                continue
+        i += 1
+    return out
+
+
+def _join(a: list[Char], b: list[Char]) -> list[Char]:
+    """Join two runs of text across a line break, dehyphenating 'deb- iasing'."""
+    if not a:
+        return list(b)
+    if not b:
+        return a
+    if len(a) >= 2 and a[-1].c in "-­" and a[-2].c.isalpha() and b[0].c.islower():
+        return a[:-1] + b
+    return a + [Char(" ", None, None)] + b
+
+
+def _inside(inner, outer, slack=2.0) -> bool:
+    cx, cy = (inner[0] + inner[2]) / 2, (inner[1] + inner[3]) / 2
+    return outer[0] - slack <= cx <= outer[2] + slack and outer[1] - slack <= cy <= outer[3] + slack
+
+
+def _rect_union(rects):
+    return (min(r[0] for r in rects), min(r[1] for r in rects), max(r[2] for r in rects), max(r[3] for r in rects))
+
+
+# --------------------------------------------------------------------------- main
+
+
+@dataclass
+class Line:
+    spans: list[dict]
+    bbox: list[float]
+    baseline: float
+    size: float
+    order: tuple
+    col: str  # "full" | "0" | "1"
+
+    def stats(self):
+        n = bold = math = 0
+        for sp in self.spans:
+            k = sum(1 for c in sp["chars"] if not c["c"].isspace())
+            n += k
+            if BOLD_RE.search(sp["font"]) or sp["flags"] & 16:
+                bold += k
+            if MATH_RE.search(sp["font"]):
+                math += k
+        n = max(n, 1)
+        return bold / n, math / n
+
+    @property
+    def text(self) -> str:
+        return "".join(c["c"] for sp in sorted(self.spans, key=lambda s: s["bbox"][0]) for c in sp["chars"]).strip()
+
+
+def _page_lines(page, body_size: float) -> list[Line]:
+    W, H = page.rect.width, page.rect.height
+    raw = page.get_text("rawdict")
+    lines: list[Line] = []
+    for bi, b in enumerate(raw["blocks"]):
+        if b["type"] != 0:
+            continue
+        for li, l in enumerate(b["lines"]):
+            if abs(l["dir"][1]) > 0.1:  # rotated text, e.g. arXiv sidebar
+                continue
+            spans = [s for s in l["spans"] if s["chars"]]
+            if not spans or not "".join(c["c"] for s in spans for c in s["chars"]).strip():
+                continue
+            # baseline of the text-bearing span at the dominant size (a lone space
+            # glyph can sit on a subscript's baseline)
+            big = max(round(s["size"]) for s in spans)
+            main = max((s for s in spans if round(s["size"]) == big),
+                       key=lambda s: sum(not c["c"].isspace() for c in s["chars"]))
+            x0, y0, x1, y1 = l["bbox"]
+            col = "full" if (x1 - x0) > 0.6 * W else ("0" if (x0 + x1) / 2 < W / 2 else "1")
+            lines.append(Line(spans, list(l["bbox"]), main["origin"][1], main["size"], (bi, li), col))
+
+    def same_col(a: Line, b: Line) -> bool:
+        return a.col == b.col or "full" in (a.col, b.col)
+
+    def absorb(m: Line, l: Line):
+        m.spans.extend(l.spans)
+        m.bbox = [min(m.bbox[0], l.bbox[0]), min(m.bbox[1], l.bbox[1]), max(m.bbox[2], l.bbox[2]), max(m.bbox[3], l.bbox[3])]
+        m.order = min(m.order, l.order)
+
+    # 1. Fragments of one visual line split at font changes (same baseline).
+    lines.sort(key=lambda l: (l.col, round(l.baseline), l.bbox[0]))
+    merged: list[Line] = []
+    for l in lines:
+        m = next(
+            (m for m in reversed(merged[-6:]) if same_col(m, l) and abs(m.baseline - l.baseline) < 1.5
+             and abs(m.size - l.size) < 1.5
+             and (l.bbox[0] - m.bbox[2] < 25 or EQNUM_RE.fullmatch(l.text))),
+            None,
+        )
+        if m:
+            absorb(m, l)
+        else:
+            merged.append(l)
+
+    # 2. Sub/superscript fragments: smaller lines overlapping a bigger line.
+    merged.sort(key=lambda l: l.size)
+    keep: list[Line] = []
+    for i, l in enumerate(merged):
+        best, best_d = None, 1e9
+        lc = (l.bbox[1] + l.bbox[3]) / 2
+        for m in merged[i + 1:]:
+            if m.size < l.size * 1.15 or not same_col(m, l):
+                continue
+            ov = min(l.bbox[3], m.bbox[3]) - max(l.bbox[1], m.bbox[1])
+            d = abs(lc - (m.bbox[1] + m.bbox[3]) / 2)
+            # fragment must straddle m's text band: top above m's baseline, bottom below m's top
+            straddles = l.bbox[1] < m.baseline - 0.5 and l.bbox[3] > m.bbox[1] + 0.5
+            if straddles and l.bbox[0] >= m.bbox[0] - 3 and l.bbox[2] <= m.bbox[2] + 12 and d < best_d:
+                best, best_d = m, d
+        if best is not None:
+            absorb(best, l)
+        else:
+            keep.append(l)
+    keep.sort(key=lambda l: l.order)
+    return keep
+
+
+def _regions(page) -> list[list]:
+    regs: list[list] = []
+    for img in page.get_image_info():
+        r = list(img["bbox"])
+        if (r[2] - r[0]) > 20 and (r[3] - r[1]) > 20:
+            regs.append(["figure", r, []])
+    try:
+        for t in page.find_tables().tables:
+            regs.append(["table", list(t.bbox), []])
+    except Exception:
+        pass
+    for r in page.cluster_drawings():
+        r = list(r)
+        if (r[2] - r[0]) > 40 and (r[3] - r[1]) > 25 and not any(_inside(r, q[1]) for q in regs):
+            regs.append(["figure", r, []])
+    return regs
+
+
+def extract(pdf_path: str) -> Doc:
+    doc = pymupdf.open(pdf_path)
+
+    size_count: dict[int, int] = {}
+    for page in doc:
+        for b in page.get_text("dict")["blocks"]:
+            for l in b.get("lines", []):
+                for s in l["spans"]:
+                    size_count[round(s["size"])] = size_count.get(round(s["size"]), 0) + len(s["text"])
+    body_size = float(max(size_count, key=size_count.get))
+
+    out: list[Para | Figure] = []
+    cur: Para | None = None
+    pending: list[Para | Figure] = []  # footnotes/captions/tables seen mid-paragraph
+    last_line: Line | None = None
+    last_page = -1
+
+    def close():
+        nonlocal cur
+        if cur is not None:
+            out.append(cur)
+            cur = None
+
+    def flush():
+        close()
+        out.extend(pending)
+        pending.clear()
+
+    for pno, page in enumerate(doc):
+        W, H = page.rect.width, page.rect.height
+        lines = _page_lines(page, body_size)
+        regs = _regions(page)
+        col_x0: dict[str, float] = {}
+        col_x1: dict[str, float] = {}
+        col_body_bottom: dict[str, float] = {}
+        for l in lines:
+            if l.size >= body_size - 0.5:
+                col_x0[l.col] = min(col_x0.get(l.col, 1e9), l.bbox[0])
+                col_x1[l.col] = max(col_x1.get(l.col, 0), l.bbox[2])
+                if l.bbox[3] < 0.94 * H:
+                    col_body_bottom[l.col] = max(col_body_bottom.get(l.col, 0), l.bbox[3])
+        emitted_regs: set[int] = set()
+        eq: Figure | None = None
+
+        for l in lines:
+            txt = l.text
+            if l.bbox[3] < 0.06 * H or l.bbox[1] > 0.94 * H or re.fullmatch(r"\d{1,4}", txt):
+                continue
+            ri = next((i for i, r in enumerate(regs) if _inside(l.bbox, r[1]) and not CAPTION_RE.match(txt)), None)
+            if ri is not None:
+                regs[ri][2].append(txt)
+                regs[ri][1] = list(_rect_union([regs[ri][1], l.bbox]))
+                if ri not in emitted_regs:
+                    emitted_regs.add(ri)
+                    pending.append(Figure(regs[ri][0], pno, (), ""))
+                    pending[-1].__dict__["_reg"] = regs[ri]
+                continue
+
+            boldf, mathf = l.stats()
+            cx0, cx1 = col_x0.get(l.col, l.bbox[0]), col_x1.get(l.col, l.bbox[2])
+            same_flow = last_line is not None and last_page == pno and last_line.col == l.col
+            ref_x0 = last_line.bbox[0] if same_flow else cx0
+            indent = l.bbox[0] > ref_x0 + 6
+            centered = l.bbox[0] > cx0 + 12 and l.bbox[2] < cx1 - 12
+            is_eq = (EQNUM_RE.search(txt) and mathf > 0.12) or (centered and mathf > 0.3)
+            if is_eq:
+                if (eq is not None and eq.page == pno and out and out[-1] is eq
+                        and -2 < l.bbox[1] - eq.bbox[3] < 8 and abs(l.bbox[0] - eq.bbox[0]) < 0.4 * W):
+                    eq.bbox = _rect_union([eq.bbox, l.bbox])
+                    eq.alt += " " + txt
+                else:
+                    flush()
+                    eq = Figure("equation", pno, tuple(l.bbox), txt)
+                    out.append(eq)
+                last_line, last_page = l, pno
+                continue
+
+            chars = _line_chars(sorted(l.spans, key=lambda s: s["bbox"][0]), pno)
+            while chars and chars[0].c == " ":
+                chars.pop(0)
+            while chars and chars[-1].c == " ":
+                chars.pop()
+
+            # Headings.
+            if boldf > 0.9 and len(txt) < 120 and not txt.endswith("."):
+                kind = "h1" if l.size > body_size + 3 else "h2" if l.size > body_size + 0.5 else "h3"
+                if cur is not None and cur.kind == kind and last_line is not None and l.bbox[1] - last_line.bbox[3] < 6:
+                    cur.chars = _join(cur.chars, chars)
+                else:
+                    flush()
+                    cur = Para(kind, chars)
+                last_line, last_page = l, pno
+                continue
+
+            small = l.size < body_size - 0.4
+            if CAPTION_RE.match(txt):
+                pending.append(Para("caption", chars))
+                continue
+            if small and pending and isinstance(pending[-1], Para) and pending[-1].kind == "caption":
+                pending[-1].chars = _join(pending[-1].chars, chars)
+                continue
+            if small and l.bbox[1] > 0.5 * H and l.bbox[1] >= col_body_bottom.get(l.col, 0) - 1:
+                starts_note = bool(chars) and ("sup" in chars[0].style or chars[0].c.isdigit())
+                if pending and isinstance(pending[-1], Para) and pending[-1].kind == "footnote" and not starts_note:
+                    pending[-1].chars = _join(pending[-1].chars, chars)
+                else:
+                    pending.append(Para("footnote", chars))
+                continue
+
+            # Body text.
+            new_para = (
+                cur is None
+                or cur.kind != "body"
+                or indent
+                or (same_flow and l.bbox[1] - last_line.bbox[3] > 0.8 * body_size)
+            )
+            if new_para:
+                flush()
+                cur = Para("body", chars)
+            else:
+                cur.chars = _join(cur.chars, chars)
+            last_line, last_page = l, pno
+
+        # Finalise region figures emitted on this page.
+        for blk in out + pending:
+            if isinstance(blk, Figure) and "_reg" in blk.__dict__:
+                reg = blk.__dict__.pop("_reg")
+                blk.bbox, blk.alt = tuple(reg[1]), " ".join(reg[2])
+        # Regions with no text at all (pure images / drawings).
+        for i, r in enumerate(regs):
+            if i not in emitted_regs:
+                pending.append(Figure(r[0], pno, tuple(r[1]), ""))
+
+    flush()
+    out = _merge_equations(out)
+    out = _rejoin_split_paragraphs(out)
+
+    np = nf = 0
+    for blk in out:
+        if isinstance(blk, Para):
+            np += 1
+            blk.id = f"p{np}"
+        else:
+            nf += 1
+            blk.id = f"f{nf}"
+    return Doc(out, body_size)
+
+
+def _para_box(p: Para):
+    rs = [c.bbox for c in p.chars if c.bbox]
+    pg = next((c.page for c in p.chars if c.page is not None), None)
+    return pg, (_rect_union(rs) if rs else None)
+
+
+def _merge_equations(blocks: list) -> list:
+    """Glue display-equation fragments (big operators, fraction bars, numbers,
+    stray 's(BE) =' lines) into one figure per equation."""
+
+    def as_eq(b):
+        if isinstance(b, Figure):
+            return (b.page, b.bbox) if b.kind == "equation" else None
+        pg, box = _para_box(b)
+        t = b.text.strip()
+        if b.kind == "body" and box and len(t) < 70 and not t.endswith(".") and (
+            EQNUM_RE.fullmatch(t) or t.endswith("=") or sum(not ch.isalnum() and not ch.isspace() for ch in t) >= 3
+        ):
+            return pg, box
+        return None
+
+    def close(a, b):
+        (pa, ra), (pb, rb) = a, b
+        if pa != pb:
+            return False
+        vgap = max(ra[1], rb[1]) - min(ra[3], rb[3])
+        hover = min(ra[2], rb[2]) - max(ra[0], rb[0])
+        return vgap < 5 and hover > -30
+
+    out: list = []
+    for b in blocks:
+        e = as_eq(b)
+        if e and out:
+            prev = out[-1]
+            pe = as_eq(prev)
+            if pe and close(pe, e) and (isinstance(prev, Figure) or isinstance(b, Figure)):
+                page, box = pe[0], _rect_union([pe[1], e[1]])
+                alt = (prev.alt if isinstance(prev, Figure) else prev.text) + " " + (b.alt if isinstance(b, Figure) else b.text)
+                out[-1] = Figure("equation", page, box, alt.strip())
+                continue
+        out.append(b)
+    return out
+
+
+def _rejoin_split_paragraphs(blocks: list) -> list:
+    """A body paragraph interrupted by a column/page break, footnotes, a figure
+    or a table continues in the next body paragraph if it stopped mid-sentence."""
+    out: list = []
+    for b in blocks:
+        if isinstance(b, Para) and b.kind == "body" and b.chars and (b.chars[0].c.islower()):
+            # find the last body paragraph, skipping floats (not equations / headings)
+            j = len(out) - 1
+            while j >= 0 and (
+                (isinstance(out[j], Para) and out[j].kind in ("footnote", "caption"))
+                or (isinstance(out[j], Figure) and out[j].kind != "equation")
+            ):
+                j -= 1
+            if j >= 0:
+                prev = out[j]
+                if isinstance(prev, Para) and prev.kind == "body":
+                    t = prev.text.rstrip()
+                    if t and (t[-1] not in ".!?:" or t.endswith("-")):
+                        prev.chars = _join(prev.chars, b.chars)
+                        continue
+        out.append(b)
+    return out
+
+
+def word_rects(para: Para) -> list[dict]:
+    """Per-word provenance: plain-text offsets plus PDF rects (one per line part)."""
+    words = []
+    i, n = 0, len(para.chars)
+    while i < n:
+        if para.chars[i].c.isspace():
+            i += 1
+            continue
+        j = i
+        while j < n and not para.chars[j].c.isspace():
+            j += 1
+        rects: list[list] = []  # [page, x0, y0, x1, y1]
+        for ch in para.chars[i:j]:
+            if ch.bbox is None:
+                continue
+            if (
+                rects
+                and rects[-1][0] == ch.page
+                and min(rects[-1][4], ch.bbox[3]) - max(rects[-1][2], ch.bbox[1]) > 0
+                and ch.bbox[0] >= rects[-1][1] - 2
+            ):
+                r = rects[-1]
+                r[1], r[2], r[3], r[4] = min(r[1], ch.bbox[0]), min(r[2], ch.bbox[1]), max(r[3], ch.bbox[2]), max(r[4], ch.bbox[3])
+            else:
+                rects.append([ch.page, *ch.bbox])
+        words.append({"s": i, "e": j, "r": [[r[0]] + [round(v, 1) for v in r[1:]] for r in rects]})
+        i = j
+    return words

@@ -1,0 +1,295 @@
+"""Build a device-friendly EPUB + provenance sidecar for one Zotero PDF attachment.
+
+Usage: uv run python -m xteiro.build <attachment_key> [--out out/]
+
+Outputs:
+  out/<Short title> - <Author> [<KEY>].epub
+  cache/<attachment_key>/provenance.json   (chapter -> paragraph -> word -> PDF rects)
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import io
+import json
+import re
+import uuid
+import zipfile
+from pathlib import Path
+
+import pymupdf
+
+from . import zotero
+from .extract import Doc, Figure, Para, extract, word_rects
+
+ROOT = Path(__file__).resolve().parents[2]
+CACHE = ROOT / "cache"
+
+# Glyph ranges in CrossNext's built-in reader fonts (lib/EpdFont/scripts/fontconvert.py).
+BUILTIN_RANGES = [
+    (0x0000, 0x017F), (0x018F, 0x018F), (0x01A0, 0x01A1), (0x01AF, 0x01B0), (0x01C4, 0x021F),
+    (0x0259, 0x0259), (0x0300, 0x036F), (0x0400, 0x04FF), (0x1EA0, 0x1EF9), (0x2000, 0x206F),
+    (0x2070, 0x209F), (0x20A0, 0x20CF), (0x2190, 0x21FF), (0x2200, 0x22FF),
+]
+
+# Rendering: device panel is 480x800; body text in images should roughly match reader text.
+EQ_ZOOM = 2.0
+FIG_MAX_W = 960  # px; device scales down, keep enough detail for tables
+
+CSS = """\
+body { margin: 0; }
+h1 { font-size: 1.4em; text-align: center; margin: 0.5em 0; }
+h2 { font-size: 1.2em; margin: 1em 0 0.3em; }
+h3 { font-size: 1.05em; margin: 0.8em 0 0.2em; }
+p { margin: 0 0 0.6em; text-align: justify; }
+p.meta { text-align: center; font-style: italic; margin: 0; }
+p.fn, p.cap { font-size: 0.85em; }
+p.fn { margin-left: 1em; }
+div.eq, div.fig { text-align: center; margin: 0.4em 0; }
+img { max-width: 100%; }
+"""
+
+
+def unsupported(text: str) -> set[str]:
+    return {c for c in text if not any(a <= ord(c) <= b for a, b in BUILTIN_RANGES)}
+
+
+def para_html(p: Para) -> str:
+    """Inline HTML for a paragraph. Visible text == p.text exactly, so that
+    device codepoint offsets line up with our char indices."""
+    out, cur = [], None
+    for ch in p.chars:
+        st = ch.style if ch.c != " " else (cur or "")
+        if st != cur:
+            if cur:
+                out.append(_close(cur))
+            if st:
+                out.append(_open(st))
+            cur = st
+        out.append(html.escape(ch.c, quote=False))
+    if cur:
+        out.append(_close(cur))
+    return "".join(out)
+
+
+def _tags(st: str) -> list[str]:
+    parts = st.split()
+    return [t for t in ("b", "i", "sub", "sup") if t in parts]
+
+
+def _open(st):
+    return "".join(f"<{t}>" for t in _tags(st))
+
+
+def _close(st):
+    return "".join(f"</{t}>" for t in reversed(_tags(st)))
+
+
+def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int]:
+    page = pdf[f.page]
+    r = pymupdf.Rect(f.bbox) + (-3, -4, 3, 4)
+    r &= page.rect
+    zoom = EQ_ZOOM
+    if r.width * zoom > FIG_MAX_W:
+        zoom = FIG_MAX_W / r.width
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=r, colorspace=pymupdf.csGRAY)
+    return pix.tobytes("png"), pix.width, pix.height
+
+
+def chapters(doc: Doc) -> list[dict]:
+    """Split into spine chapters at h1/h2 headings."""
+    chs: list[dict] = [{"title": "Front matter", "blocks": []}]
+    for b in doc.blocks:
+        if isinstance(b, Para) and b.kind in ("h1", "h2") and chs[-1]["blocks"] and not (
+            b.kind == "h1" and len(chs) == 1
+        ):
+            chs.append({"title": b.text, "blocks": []})
+        if isinstance(b, Para) and b.kind == "h1" and len(chs) == 1:
+            chs[0]["title"] = b.text
+        chs[-1]["blocks"].append(b)
+    return [c for c in chs if c["blocks"]]
+
+
+def xhtml(title: str, body: str, lang: str) -> str:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE html>\n'
+        f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="{lang}" xml:lang="{lang}">\n'
+        f'<head><meta charset="utf-8"/><title>{html.escape(title)}</title>'
+        '<link rel="stylesheet" type="text/css" href="style.css"/></head>\n'
+        f"<body>\n{body}\n</body>\n</html>\n"
+    )
+
+
+def build(attachment_key: str, outdir: Path) -> Path:
+    item = zotero.load(attachment_key)
+    doc = extract(str(item.pdf))
+    pdf = pymupdf.open(item.pdf)
+    lang = (item.language or "en").split("-")[0].lower()[:2] or "en"
+
+    chs = chapters(doc)
+    files: dict[str, bytes] = {}
+    manifest: list[tuple[str, str, str]] = []  # id, href, media-type
+    spine: list[str] = []
+    prov_chapters = []
+    missing: dict[str, int] = {}
+
+    # Title page with metadata (the device shows it as the first page).
+    meta_bits = [f"<h1>{html.escape(item.title)}</h1>"]
+    if item.creators:
+        meta_bits.append(f'<p class="meta">{html.escape(", ".join(item.creators))}</p>')
+    venue = ", ".join(x for x in (item.publication, item.date[:4]) if x)
+    if venue:
+        meta_bits.append(f'<p class="meta">{html.escape(venue)}</p>')
+    if item.doi:
+        meta_bits.append(f'<p class="meta">doi:{html.escape(item.doi)}</p>')
+    files["title.xhtml"] = xhtml(item.title, "\n".join(meta_bits), lang).encode()
+    manifest.append(("title", "title.xhtml", "application/xhtml+xml"))
+    spine.append("title")
+
+    for ci, ch in enumerate(chs, start=1):
+        name = f"ch{ci:02d}.xhtml"
+        parts: list[str] = []
+        prov_blocks = []
+        for b in ch["blocks"]:
+            if isinstance(b, Para):
+                if b.kind == "h1" and ci == 1:
+                    continue  # already on the title page
+                for c in unsupported(b.text):
+                    missing[c] = missing.get(c, 0) + 1
+                inner = para_html(b)
+                tag = {"h1": "h2", "h2": "h2", "h3": "h3"}.get(b.kind, "p")
+                cls = {"footnote": ' class="fn"', "caption": ' class="cap"'}.get(b.kind, "")
+                parts.append(f'<{tag} id="{b.id}"{cls}>{inner}</{tag}>')
+                prov_blocks.append({"id": b.id, "kind": b.kind, "text": b.text, "words": word_rects(b)})
+            else:
+                png, w, h = render_figure(pdf, b)
+                img = f"img/{b.id}.png"
+                files[img] = png
+                manifest.append((f"img_{b.id}", img, "image/png"))
+                alt = html.escape(b.alt or b.kind, quote=True)
+                cls = "eq" if b.kind == "equation" else "fig"
+                parts.append(f'<div class="{cls}" id="{b.id}"><img src="{img}" alt="{alt}" width="{w}" height="{h}"/></div>')
+                prov_blocks.append({"id": b.id, "kind": b.kind, "alt": b.alt, "page": b.page, "bbox": [round(v, 1) for v in b.bbox]})
+        files[name] = xhtml(ch["title"], "\n".join(parts), lang).encode()
+        manifest.append((f"ch{ci:02d}", name, "application/xhtml+xml"))
+        spine.append(f"ch{ci:02d}")
+        prov_chapters.append({"spine_index": len(spine) - 1, "href": name, "title": ch["title"], "blocks": prov_blocks})
+
+    # Navigation (EPUB3 nav + EPUB2 ncx for older readers).
+    nav_items = "\n".join(
+        f'<li><a href="{c["href"]}">{html.escape(c["title"])}</a></li>' for c in prov_chapters
+    )
+    files["nav.xhtml"] = xhtml(
+        "Contents", f'<nav epub:type="toc" id="toc"><h2>Contents</h2><ol>\n{nav_items}\n</ol></nav>', lang
+    ).encode()
+    manifest.append(("nav", "nav.xhtml", "application/xhtml+xml"))
+    files["style.css"] = CSS.encode()
+    manifest.append(("css", "style.css", "text/css"))
+
+    book_id = f"urn:zotero:{item.key}"
+    ncx_points = "\n".join(
+        f'<navPoint id="n{i}" playOrder="{i}"><navLabel><text>{html.escape(c["title"])}</text></navLabel>'
+        f'<content src="{c["href"]}"/></navPoint>'
+        for i, c in enumerate(prov_chapters, start=1)
+    )
+    files["toc.ncx"] = (
+        '<?xml version="1.0" encoding="utf-8"?>\n<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">'
+        f'<head><meta name="dtb:uid" content="{book_id}"/></head>'
+        f"<docTitle><text>{html.escape(item.title)}</text></docTitle><navMap>{ncx_points}</navMap></ncx>"
+    ).encode()
+    manifest.append(("ncx", "toc.ncx", "application/x-dtbncx+xml"))
+
+    # OPF metadata: Zotero key is the book identity; everything else is for display/search.
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    md = [
+        f'<dc:identifier id="bookid">{book_id}</dc:identifier>',
+        f"<dc:title>{html.escape(item.title)}</dc:title>",
+        f"<dc:language>{lang}</dc:language>",
+        f'<meta property="dcterms:modified">{now}</meta>',
+    ]
+    for i, c in enumerate(item.creators):
+        md.append(f'<dc:creator id="cr{i}">{html.escape(c)}</dc:creator>')
+        first, _, last = c.rpartition(" ")
+        md.append(f'<meta refines="#cr{i}" property="file-as">{html.escape(last + (", " + first if first else ""))}</meta>')
+        md.append(f'<meta refines="#cr{i}" property="display-seq">{i + 1}</meta>')
+    if item.date:
+        md.append(f"<dc:date>{html.escape(item.date)}</dc:date>")
+    if item.doi:
+        md.append(f"<dc:identifier>doi:{html.escape(item.doi)}</dc:identifier>")
+        md.append(f"<dc:source>https://doi.org/{html.escape(item.doi)}</dc:source>")
+    if item.publication:
+        md.append(f"<dc:publisher>{html.escape(item.publication)}</dc:publisher>")
+    if item.abstract:
+        md.append(f"<dc:description>{html.escape(item.abstract)}</dc:description>")
+    md.append(f'<meta property="xteiro:zotero-item">{item.key}</meta>')
+    md.append(f'<meta property="xteiro:zotero-attachment">{item.attachment_key}</meta>')
+    if item.citekey:
+        md.append(f'<meta property="xteiro:citekey">{html.escape(item.citekey)}</meta>')
+
+    man_xml = "\n".join(
+        f'<item id="{i}" href="{h}" media-type="{t}"' + (' properties="nav"' if i == "nav" else "") + "/>"
+        for i, h, t in manifest
+    )
+    spine_xml = "\n".join(f'<itemref idref="{s}"/>' for s in spine)
+    files["content.opf"] = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid" '
+        'prefix="xteiro: https://github.com/xteiro/ns#">\n'
+        f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">\n' + "\n".join(md) + "\n</metadata>\n"
+        f"<manifest>\n{man_xml}\n</manifest>\n<spine toc=\"ncx\">\n{spine_xml}\n</spine>\n</package>\n"
+    ).encode()
+
+    # Write the zip (mimetype first, stored).
+    short = re.sub(r"[^\w\- ]+", "", item.title)[:60].strip()
+    epub = outdir / f"{short} - {item.short_author} [{item.key}].epub"
+    outdir.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
+        z.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+            "</rootfiles></container>",
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
+        for name, data in files.items():
+            z.writestr(f"OEBPS/{name}", data, compress_type=zipfile.ZIP_DEFLATED)
+    epub.write_bytes(buf.getvalue())
+
+    prov = {
+        "zotero_item": item.key,
+        "zotero_attachment": item.attachment_key,
+        "pdf": str(item.pdf),
+        "epub": epub.name,
+        "book_id": book_id,
+        "clipping_header": f"{item.title} ({', '.join(item.creators)})",
+        "built": now,
+        "chapters": prov_chapters,
+    }
+    pdir = CACHE / attachment_key
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "provenance.json").write_text(json.dumps(prov, ensure_ascii=False))
+
+    n_para = sum(isinstance(b, Para) for b in doc.blocks)
+    n_fig = len(doc.blocks) - n_para
+    print(f"wrote {epub} ({epub.stat().st_size // 1024} KiB): {len(chs)} chapters, {n_para} paragraphs, {n_fig} images")
+    if missing:
+        top = sorted(missing.items(), key=lambda kv: -kv[1])
+        print("glyphs not in built-in font (paragraphs affected):",
+              " ".join(f"{c}(U+{ord(c):04X})×{n}" for c, n in top))
+    return epub
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("attachment_key")
+    ap.add_argument("--out", type=Path, default=ROOT / "out")
+    a = ap.parse_args()
+    build(a.attachment_key, a.out)
+
+
+if __name__ == "__main__":
+    main()
