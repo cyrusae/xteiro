@@ -18,3 +18,14 @@ Environment: `CROSSPOINT_SIM_SD=<dir>` (SD card root), `CROSSPOINT_SIM_HIDDEN=1`
 Making a highlight (touch, X4 Pro): `TAP:x,y,900` long-presses a word; drag the end handle
 (≈30 px below the word) with a slow `SWIPE`; then tap **Save quote** in the toolbar above the selection.
 Results land in `<sd>/My Clippings.txt` and `<sd>/.crosspoint/clippings/epub_<hash>.bin`.
+
+## Math font
+
+CrossNext has no per-glyph fallback for book text, so the reader family itself must
+contain math symbols. `tools/mathfont.py` builds **Noto Serif Math**: Noto Serif plus
+~1960 glyphs Noto lacks (operators, arrows, ⟨⟩, ℓ, combining vector arrow U+20D7,
+math alphanumerics) taken from STIXGeneral and converted to TrueType outlines
+(FreeInkFont rejects CFF `.otf`: "FreeInkFont could not parse STIX").
+Copy `Noto Serif Math/` to `/fonts/` on the SD card and pick it in Settings → Reader → Font Family.
+In the simulator, `SIM_FONT_DIR=<dir> simrun.sh …` installs it and preselects it via
+`/.crosspoint/settings.json` (`sdFontFamilyName`).
