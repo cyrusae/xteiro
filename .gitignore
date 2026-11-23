@@ -5,3 +5,4 @@ cache/
 out/
 *.epub
 .DS_Store
+.env
