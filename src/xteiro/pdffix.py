@@ -114,12 +114,15 @@ class FontFixer:
     def __init__(self, doc: pymupdf.Document):
         self.doc = doc
         self.by_xref: dict[int, dict[str, str]] = {}
+        self.big_by_xref: dict[int, set[str]] = {}  # chars that are sized/extensible delimiters
         self.fixed = Counter()
+        self.delims: dict[int, list[tuple]] = defaultdict(list)  # page -> bboxes of big delimiters
 
     def _font_map(self, xref: int, basefont: str) -> dict[str, str]:
         if xref in self.by_xref:
             return self.by_xref[xref]
         m: dict[str, str] = {}
+        diffs_name: dict[str, str] = {}
         if True:
             diffs = _differences(self.doc, xref)
             kind, tu = self.doc.xref_get_key(xref, "ToUnicode")
@@ -128,7 +131,6 @@ class FontFixer:
                     tomap = _parse_tounicode(self.doc.xref_stream(int(tu.split()[0])) or b"")
                 except Exception:
                     tomap = {}
-                diffs_name = {}
                 for code, name in diffs.items():
                     right = glyph_unicode(name)
                     wrong = tomap.get(code, chr(code) if 32 < code < 127 else "")
@@ -142,16 +144,20 @@ class FontFixer:
                 if len(set(real)) != len(real):
                     m = {}
         self.by_xref[xref] = m
+        self.big_by_xref[xref] = {w for w, n in (diffs_name.items() if m else ())
+                                  if re.search(r"big|Big|(tp|ex|bt|mid)$", n)}
         return m
 
     def page_maps(self, page: pymupdf.Page) -> dict[str, dict[str, str]]:
         """Span font name (as MuPDF reports it: no subset tag, sometimes truncated) -> map."""
         maps: dict[str, dict[str, str]] = {}
+        self._big: dict[str, set[str]] = {}
         for f in page.get_fonts(full=False):
             xref, base = f[0], f[3].split("+", 1)[-1]
             m = self._font_map(xref, base)
             if m:
                 maps[base] = m
+                self._big[base] = self.big_by_xref.get(xref, set())
         return maps
 
     def fix_rawdict(self, page: pymupdf.Page, raw: dict) -> dict:
@@ -161,11 +167,14 @@ class FontFixer:
         for b in raw["blocks"]:
             for l in b.get("lines", []):
                 for s in l["spans"]:
-                    m = next((mm for base, mm in maps.items() if base.startswith(s["font"])), None)
-                    if not m:
+                    base = next((b for b in maps if b.startswith(s["font"])), None)
+                    if not base:
                         continue
+                    m, big = maps[base], self._big.get(base, set())
                     keep = []
                     for c in s["chars"]:
+                        if c["c"] in big:  # sized/extensible delimiter: marks a display
+                            self.delims[page.number].append(tuple(c["bbox"]))
                         if c["c"] in m:
                             self.fixed[(s["font"], c["c"], m[c["c"]])] += 1
                             c["c"] = m[c["c"]]

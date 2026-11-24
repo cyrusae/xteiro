@@ -330,6 +330,102 @@ def _regions(page) -> list[list]:
     return regs
 
 
+def _cluster(rects: list[tuple], gap: float) -> list[list[float]]:
+    """Union-find of rects closer than `gap`; returns cluster bboxes."""
+    boxes = [list(r) for r in rects]
+    merged = True
+    while merged:
+        merged = False
+        out: list[list[float]] = []
+        for b in boxes:
+            for o in out:
+                if b[0] - gap <= o[2] and o[0] - gap <= b[2] and b[1] - gap <= o[3] and o[1] - gap <= b[3]:
+                    o[0], o[1], o[2], o[3] = min(o[0], b[0]), min(o[1], b[1]), max(o[2], b[2]), max(o[3], b[3])
+                    merged = True
+                    break
+            else:
+                out.append(b)
+        boxes = out
+    return boxes
+
+
+def _grow(box: list[float], lines: list, W: float, dx: float, dy: float) -> tuple[list[float], list[str]]:
+    """Absorb short text lines (node labels, brace contents) near the drawn shape."""
+    box, texts, used = list(box), [], set()
+    changed = True
+    while changed:
+        changed = False
+        for i, l in enumerate(lines):
+            if i in used or (l.bbox[2] - l.bbox[0]) > W:
+                continue
+            x0, y0, x1, y1 = l.bbox
+            if x0 >= box[0] - dx and x1 <= box[2] + dx and y0 >= box[1] - dy and y1 <= box[3] + dy:
+                used.add(i)
+                texts.append(l.text)
+                box = [min(box[0], x0), min(box[1], y0), max(box[2], x1), max(box[3], y1)]
+                changed = True
+    return box, texts
+
+
+def _diagram_regions(page, lines: list, pieces: list[tuple]) -> list[list]:
+    """Things drawn rather than written, that read as gibberish if reflowed:
+    * trees (syntax trees, derivations): diagonal vector strokes + short labels
+    * displays built from extensible delimiters (big braces/brackets stacked
+      from pieces), e.g. a brace-grouped list of words: equation images."""
+    # "short label" = clearly narrower than a full line of the text column
+    widths = sorted((l.bbox[2] - l.bbox[0]) for l in lines)
+    col = widths[int(len(widths) * 0.9)] if widths else page.rect.width
+    W = 0.8 * col
+    PW = page.rect.width
+    regs = []
+    diag, strokes = [], []
+    for dr in page.get_drawings():
+        for it in dr["items"]:
+            if it[0] == "l":
+                p, q = it[1], it[2]
+                seg = (min(p.x, q.x), min(p.y, q.y), max(p.x, q.x), max(p.y, q.y))
+                if abs(q.x - p.x) > 2 and abs(q.y - p.y) > 2:
+                    diag.append(seg)
+                    strokes.append(seg)
+                elif abs(q.x - p.x) < 0.5 * PW:  # stems, triangle bases (not page-wide rules)
+                    strokes.append(seg)
+            elif it[0] == "c":  # movement arrows
+                strokes.append(tuple(pymupdf.Rect(it[1], it[4]).normalize() | pymupdf.Rect(it[2], it[3]).normalize()))
+    for box in _cluster(strokes, 30):
+        n = sum(1 for d in diag if _inside(d, box, slack=1))
+        if n >= 2:
+            for _ in range(3):  # labels around the strokes (roots sit well above the first branch)
+                box, texts = _grow(box, lines, W, dx=40, dy=22)
+            regs.append(["figure", box, texts])
+    for box in _cluster(pieces, 6):
+        # A delimiter display = the text rows its pieces span (any width: a brace
+        # can sit mid-sentence, "He {knows|expects} ..."). Glyph boxes overhang
+        # their ink, so the vertical extent comes from those rows, not the pieces.
+        # full-column lines are the surrounding paragraph, not the display
+        rows = [l for l in lines if box[1] - 2 <= (l.bbox[1] + l.bbox[3]) / 2 <= box[3] + 2
+                and (l.bbox[2] - l.bbox[0]) < 0.95 * col]
+        if not rows:
+            continue
+        y0 = min(l.bbox[1] for l in rows) - 2
+        y1 = max(l.bbox[3] for l in rows) + 2
+        regs.append(["equation", [min([box[0]] + [l.bbox[0] for l in rows]), y0,
+                                  max([box[2]] + [l.bbox[2] for l in rows]), y1], [l.text for l in rows]])
+    out = []
+    for b in _cluster([tuple(r[1]) for r in regs], 4):  # merge overlaps; a tree wins over a brace
+        kinds = {r[0] for r in regs if _inside(r[1], b, slack=1)}
+        # the example number "(64)" to the left belongs with it
+        for l in lines:
+            if re.fullmatch(r"\(\d+[a-z]?\)", l.text) and l.bbox[2] <= b[0] and b[1] - 4 <= l.bbox[1] <= b[3]:
+                b = [min(b[0], l.bbox[0]), min(b[1], l.bbox[1]), b[2], max(b[3], l.bbox[3])]
+        kind = "figure" if "figure" in kinds else "equation"
+        pr = page.rect  # drawings can lie partly or wholly off the page (clipped art)
+        b = [max(b[0], pr.x0), max(b[1], pr.y0), min(b[2], pr.x1), min(b[3], pr.y1)]
+        if b[2] - b[0] < 8 or b[3] - b[1] < 6:
+            continue
+        out.append([kind, b, []])
+    return out
+
+
 def extract(pdf_path: str) -> Doc:
     doc = pymupdf.open(pdf_path)
 
@@ -377,6 +473,15 @@ def extract(pdf_path: str) -> Doc:
         if drop:
             lines = [l for l in lines if not any(_inside(l.bbox, bb, slack=3) or _inside(bb, l.bbox, slack=3) for bb in drop)]
         regs = _regions(page)
+        for r in _diagram_regions(page, lines, fixer.delims.get(pno, [])):
+            if any(_inside(r[1], q[1]) for q in regs):
+                continue
+            touching = [q for q in regs if _inside(q[1], r[1], slack=6) or (
+                q[1][0] < r[1][2] and r[1][0] < q[1][2] and q[1][1] < r[1][3] and r[1][1] < q[1][3])]
+            for q in touching:  # pieces of the same drawing found by the generic clusterer
+                regs.remove(q)
+                r[1] = list(_rect_union([r[1], q[1]]))
+            regs.append(r)
         col_x0: dict[str, float] = {}
         col_x1: dict[str, float] = {}
         col_body_bottom: dict[str, float] = {}

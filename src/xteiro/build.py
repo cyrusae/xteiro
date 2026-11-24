@@ -171,6 +171,8 @@ def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int, bo
     page = pdf[f.page]
     r = pymupdf.Rect(f.bbox) + (-3, -4, 3, 4)
     r &= page.rect
+    if r.is_empty or r.width < 2 or r.height < 2:  # degenerate region: render a blank sliver
+        r = pymupdf.Rect(page.rect.x0, page.rect.y0, page.rect.x0 + 4, page.rect.y0 + 4)
     if f.kind == "equation":
         zoom = min(EQ_ZOOM, FIG_MAX_W / r.width)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), clip=r, colorspace=pymupdf.csGRAY)
@@ -287,7 +289,7 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 8
+BUILDER_VERSION = 9
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:

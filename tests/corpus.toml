@@ -54,7 +54,7 @@ exercises = "many short sections (36 chapters)"
 
 [papers.YSDB8RGW]
 title = "Morzycki 2014, Modification (book, 327 pp)"
-exercises = "book length; PDF outline drives chapters (2 levels split, 3 in nav); MathDesign fonts with broken ToUnicode (\\exists came out as '9', angle brackets as 'h'/'i'); running heads + 'DRAFT' watermark on every page"
+exercises = "book length; syntax trees (diagonal strokes + labels -> figure images); brace displays built from sized/extensible delimiters (-> equation images); PDF outline drives chapters (2 levels split, 3 in nav); MathDesign fonts with broken ToUnicode (\\exists came out as '9', angle brackets as 'h'/'i'); running heads + 'DRAFT' watermark on every page"
 must = ["∃x[", "∀x[", "⟨e,t⟩"]
 must_not = ["DRAFT", "9x[", "8x[", "he,ti"]
 # Linguistic examples/glosses are laid out in columns our reading order doesn't
