@@ -99,6 +99,8 @@ def _line_chars(spans: list[dict], page: int) -> list[Char]:
         ):
             out.append(Char(" ", None, None))
         for c in sp["chars"]:
+            if ord(c["c"]) < 0x20 or 0xD800 <= ord(c["c"]) <= 0xDFFF or c["c"] in "\ufffe\uffff":
+                continue  # control codes from math fonts aren't text (and aren't legal XML)
             out.append(Char(c["c"], page, tuple(c["bbox"]), st))
         prev_x1 = sp["chars"][-1]["bbox"][2]
     return _normalize(out, accents)

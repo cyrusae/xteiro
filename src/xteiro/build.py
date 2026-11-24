@@ -54,6 +54,14 @@ div.rot { page-break-before: always; page-break-after: always; margin: 0; }
 """
 
 
+_XML_BAD = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def xml_safe(t: str) -> str:
+    """Drop characters XML 1.0 forbids (PDF math fonts emit control codes)."""
+    return _XML_BAD.sub("", t)
+
+
 NON_VISIBLE = {"head", "style", "script", "title", "rp"}
 
 
@@ -205,7 +213,7 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 3
+BUILDER_VERSION = 4
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
@@ -259,7 +267,7 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
                 img = f"img/{b.id}.png"
                 files[img] = png
                 manifest.append((f"img_{b.id}", img, "image/png"))
-                alt = html.escape(b.alt or b.kind, quote=True)
+                alt = html.escape(xml_safe(b.alt or b.kind), quote=True)
                 cls = "eq" if b.kind == "equation" else ("fig rot" if rotated else "fig")
                 parts.append(f'<div class="{cls}" id="{b.id}"><img src="{img}" alt="{alt}" width="{w}" height="{h}"/></div>')
                 prov_blocks.append({"id": b.id, "kind": b.kind, "alt": b.alt, "page": b.page,
