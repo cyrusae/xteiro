@@ -25,7 +25,7 @@ import pymupdf
 from .zotero import Item, Zotero
 from .extract import Doc, Figure, Para, extract, word_rects
 
-from . import config
+from . import config, cover
 
 # Glyph ranges in CrossNext's built-in reader fonts (lib/EpdFont/scripts/fontconvert.py).
 BUILTIN_RANGES = [
@@ -213,10 +213,11 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 5
+BUILDER_VERSION = 6
 
 
-def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
+def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:
+    """label: short text for the cover's tab (the Zotero collection)."""
     item = item or Zotero().load(attachment_key)
     doc = extract(str(item.pdf))
     pdf = pymupdf.open(item.pdf)
@@ -334,8 +335,12 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
     if item.citekey:
         md.append(f'<meta property="xteiro:citekey">{html.escape(item.citekey)}</meta>')
 
+    files["cover.png"] = cover.render(item.key, item.title, item.creators, item.date,
+                                            item.publication, label)
+    manifest.append(("cover-image", "cover.png", "image/png"))
+    md.append('<meta name="cover" content="cover-image"/>')
     man_xml = "\n".join(
-        f'<item id="{i}" href="{h}" media-type="{t}"' + (' properties="nav"' if i == "nav" else "") + "/>"
+        f'<item id="{i}" href="{h}" media-type="{t}"' + ({"nav": ' properties="nav"', "cover-image": ' properties="cover-image"'}.get(i, "")) + "/>"
         for i, h, t in manifest
     )
     spine_xml = "\n".join(f'<itemref idref="{s}"/>' for s in spine)
@@ -382,6 +387,10 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
     pdir = config.get().cache / attachment_key
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "provenance.json").write_text(json.dumps(prov, ensure_ascii=False))
+    # Keep every build's provenance by its device id: a copy already on the device
+    # still syncs highlights correctly after the book is rebuilt.
+    (pdir / "builds").mkdir(exist_ok=True)
+    (pdir / "builds" / f"{prov['koreader_hash']}.json").write_text(json.dumps(prov, ensure_ascii=False))
 
     n_para = sum(isinstance(b, Para) for b in doc.blocks)
     n_fig = len(doc.blocks) - n_para

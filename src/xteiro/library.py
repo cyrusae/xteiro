@@ -63,6 +63,35 @@ def selected_items(z: Zotero, cfg: config.Config, log=print) -> list[dict]:
     return list(by_key.values())
 
 
+PROGRESS_STEP = 0.05  # write to Zotero when progress moves this much (or a day passes)
+
+
+def record_progress(item_key: str, pct: float, apply: bool, log=print) -> None:
+    """Keep the latest reading progress in library.json (shown in the catalog) and,
+    throttled, in the item's Extra field as e.g. 'Xteink-Progress: 62% (2026-11-24)'."""
+    cfg = config.get()
+    state = load_state()
+    ent = state.get(item_key)
+    if ent is None:
+        return
+    pct = max(0.0, min(1.0, pct))
+    today = time.strftime("%Y-%m-%d")
+    ent["progress"], ent["progress_at"] = pct, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    last = ent.get("progress_written")  # [pct, date]
+    due = cfg.progress_field and (last is None or abs(pct - last[0]) >= PROGRESS_STEP
+                                  or (pct >= 0.999) != (last[0] >= 0.999) or (last[1] != today and pct != last[0]))
+    if due:
+        value = f"{round(pct * 100)}% ({today})"
+        if apply:
+            Zotero(cfg).set_extra_field(item_key, cfg.progress_field, value)
+            ent["progress_written"] = [pct, today]
+            log(f"progress {item_key}: {cfg.progress_field}: {value}")
+        else:
+            log(f"progress {item_key}: would set {cfg.progress_field}: {value} (dry run)")
+    state[item_key] = ent
+    save_state(state)
+
+
 def mark_finished(item_key: str, apply: bool, log=print) -> None:
     """Device said the book is finished: tidy Zotero per XTEIRO_ON_FINISH."""
     cfg = config.get()
@@ -137,7 +166,7 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
                 continue
             log(f"  build {key} {title[:60]!r}")
             item = z.load(att["key"])
-            epub = build(att["key"], lib, item=item)
+            epub = build(att["key"], lib, item=item, label=cols[-1] if cols else None)
             if prev.get("epub") and prev["epub"] != epub.name:
                 (lib / prev["epub"]).unlink(missing_ok=True)
             state[key] = {
@@ -145,6 +174,7 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
                 "attachment": att["key"], "md5": md5, "builder_version": BUILDER_VERSION, "epub": epub.name,
                 "title": item.title, "creators": item.creators, "date": item.date, "abstract": item.abstract,
                 "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                **{k: prev[k] for k in ("progress", "progress_at", "progress_written", "finished") if k in prev},
                 "added": prev.get("added") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             save_state(state)

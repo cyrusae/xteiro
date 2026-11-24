@@ -96,7 +96,11 @@ def provenances() -> list[dict]:
 
 
 def provenance_for_doc(document: str) -> dict | None:
-    """Match a CrossNext document id (binary or filename hash) to a built book."""
+    """Match a CrossNext document id to a built book. The binary hash identifies one
+    exact build (older builds are kept under cache/<att>/builds/); the filename hash
+    falls back to the latest build of that book."""
+    for p in config.get().cache.glob(f"*/builds/{document}.json"):
+        return json.loads(p.read_text())
     return next((p for p in provenances() if document in (p.get("koreader_hash"), p.get("filename_hash"))), None)
 
 
@@ -215,7 +219,7 @@ def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> list[
         if not verify(prov, clip):
             log("      SKIP: text at these offsets differs (EPUB on device is from another build?)")
             continue
-        made = []
+        made, created = [], []
         for h in map_clip(prov, clip):
             # Web API: our text (clean, includes math the text layer garbles);
             # local zotero-cli places by searching the page, so it needs the text layer's version
@@ -236,8 +240,11 @@ def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> list[
                 continue
             log(f"      → created {ak}")
             made.append(ak)
+            created.append(ak)
         if made:
-            ledger[key] = {"annotations": made, "text": clip.text, "chapter": clip.chapter, "clip_id": clip.id}
+            # "created" = made by xteiro (safe to delete later); linked pre-existing ones are not
+            ledger[key] = {"annotations": made, "created": created, "text": clip.text, "chapter": clip.chapter,
+                           "clip_id": clip.id}
             ledger_path.parent.mkdir(parents=True, exist_ok=True)
             ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=1))
             keys += made
@@ -262,3 +269,34 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def forget_device_clip(prov: dict, clip_id: str, apply: bool, log=print) -> list[str]:
+    """The device deleted clipping `clip_id`: delete the Zotero highlights xteiro
+    created for it (never ones it only linked to). Returns deleted keys."""
+    cfg = config.get()
+    ledger_path = cfg.cache / prov["zotero_attachment"] / "imported.json"
+    if not ledger_path.exists():
+        return []
+    ledger = json.loads(ledger_path.read_text())
+    hits = [k for k, e in ledger.items() if e.get("clip_id") == clip_id]
+    gone = []
+    for k in hits:
+        e = ledger[k]
+        mine = e.get("created", [])
+        if not apply:
+            log(f"device deleted {clip_id!r}: would delete Zotero {', '.join(mine) or 'nothing (linked only)'} (dry run)")
+            continue
+        z = Zotero(cfg)
+        for ak in mine:
+            try:
+                z.delete_annotation(ak)
+                gone.append(ak)
+            except Exception as ex:
+                log(f"  couldn't delete {ak}: {ex}")
+        log(f"device deleted {e['text'][:50]!r}: deleted Zotero {', '.join(gone) or 'nothing'}"
+            + (f"; kept linked {', '.join(set(e['annotations']) - set(mine))}" if set(e["annotations"]) - set(mine) else ""))
+        del ledger[k]
+    if apply and hits:
+        ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=1))
+    return gone

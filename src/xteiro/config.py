@@ -23,6 +23,10 @@ Everything that differs between "on my laptop" and "on the homelab" lives here.
                          blue, purple, magenta, orange, gray) or #rrggbb (default yellow)
   XTEIRO_SKIP_FINISHED   "1" to leave out items carrying XTEIRO_FINISHED_TAG even if they are
                          tagged/in the collection (default: selection wins, see README)
+  XTEIRO_DEVICE_DELETES  "keep" (default): deleting a highlight on the device leaves Zotero alone;
+                         "delete": also delete the Zotero highlight xteiro created for it
+  XTEIRO_PROGRESS_FIELD  Extra-field name for reading progress written to Zotero
+                         (default "Xteink-Progress"; "" to not write progress)
   XTEIRO_PUSH_HIGHLIGHTS "0" to stop sending Zotero highlights/underlines to the device (default on)
   XTEIRO_SYNC_USER / XTEIRO_SYNC_PASSWORD   credentials the device uses (sync + OPDS)
   XTEIRO_PUBLIC_URL      how the device reaches the server, for OPDS links (optional)
@@ -62,6 +66,8 @@ class Config:
     annotation_tag: str
     highlight_color: str
     push_highlights: bool
+    device_deletes: str
+    progress_field: str
     skip_finished: bool
     sync_user: str | None
     sync_password: str | None
@@ -112,6 +118,8 @@ def get() -> Config:
         raise SystemExit("ZOTERO_API_KEY is set but ZOTERO_USER_ID is not (see zotero.org/settings/keys)")
     if (e("XTEIRO_ON_FINISH") or "remove").lower() not in ("remove", "keep", "none"):
         raise SystemExit("XTEIRO_ON_FINISH must be remove, keep or none")
+    if (e("XTEIRO_DEVICE_DELETES") or "keep").lower() not in ("keep", "delete"):
+        raise SystemExit("XTEIRO_DEVICE_DELETES must be keep or delete")
     return Config(
         data_dir=Path(e("XTEIRO_DATA_DIR") or REPO).expanduser().resolve(),
         zotero_api_key=e("ZOTERO_API_KEY") or None,
@@ -125,6 +133,8 @@ def get() -> Config:
         annotation_tag=e("XTEIRO_ANNOTATION_TAG") or "xteink",
         highlight_color=parse_color(e("XTEIRO_HIGHLIGHT_COLOR") or "yellow"),
         push_highlights=(e("XTEIRO_PUSH_HIGHLIGHTS") or "1").lower() not in ("0", "false", "no", "off"),
+        device_deletes=(e("XTEIRO_DEVICE_DELETES") or "keep").lower(),
+        progress_field=e("XTEIRO_PROGRESS_FIELD", "Xteink-Progress"),
         skip_finished=(e("XTEIRO_SKIP_FINISHED") or "").lower() in ("1", "true", "yes", "on"),
         sync_user=e("XTEIRO_SYNC_USER") or None,
         sync_password=e("XTEIRO_SYNC_PASSWORD") or None,

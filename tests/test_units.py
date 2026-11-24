@@ -210,3 +210,82 @@ def test_push_ignores_barely_touched_words():
     doc, prov = _pdf_and_prov()
     ann = {"key": "K", "page_index": 0, "rects": _zotero_rects(doc, 0, [[28, 9, 40, 21]])}  # sliver of alpha, 25% of beta
     assert map_annotation(prov, doc, ann) == []
+
+
+# ---------------------------------------------------------------- deletions, progress, covers
+class FakeZotero:
+    calls: list = []
+
+    def __init__(self, cfg=None):
+        pass
+
+    def delete_annotation(self, key):
+        FakeZotero.calls.append(("delete", key))
+
+    def set_extra_field(self, item, field, value):
+        FakeZotero.calls.append(("extra", item, field, value))
+
+
+def test_device_delete_only_removes_what_xteiro_created(data_dir, monkeypatch):
+    import json
+
+    from xteiro import clippings
+
+    monkeypatch.setattr(clippings, "Zotero", FakeZotero)
+    FakeZotero.calls = []
+    led = data_dir / "cache" / "ATT00001" / "imported.json"
+    led.parent.mkdir(parents=True)
+    led.write_text(json.dumps({
+        "k1": {"annotations": ["MADE0001"], "created": ["MADE0001"], "text": "a", "chapter": "", "clip_id": "dev1"},
+        "k2": {"annotations": ["LINK0001"], "created": [], "text": "b", "chapter": "", "clip_id": "dev2"},
+        "k3": {"annotations": ["OLD00001"], "text": "c", "chapter": "", "clip_id": "dev3"},  # pre-'created' ledger
+    }))
+    prov = {"zotero_attachment": "ATT00001"}
+    assert clippings.forget_device_clip(prov, "dev1", apply=False, log=lambda *_: None) == []
+    assert FakeZotero.calls == []
+    assert clippings.forget_device_clip(prov, "dev1", apply=True, log=lambda *_: None) == ["MADE0001"]
+    assert clippings.forget_device_clip(prov, "dev2", apply=True, log=lambda *_: None) == []
+    assert clippings.forget_device_clip(prov, "dev3", apply=True, log=lambda *_: None) == []
+    assert FakeZotero.calls == [("delete", "MADE0001")]
+    assert json.loads(led.read_text()) == {}  # forgotten, so a re-highlight imports fresh
+
+
+def test_progress_is_throttled(data_dir, monkeypatch):
+    from xteiro import library
+
+    monkeypatch.setattr(library, "Zotero", FakeZotero)
+    FakeZotero.calls = []
+    library.save_state({"ITEM0001": {"title": "T"}})
+    for pct in (0.10, 0.12, 0.14, 0.16, 0.5, 1.0):
+        library.record_progress("ITEM0001", pct, apply=True, log=lambda *_: None)
+    vals = [c[3].split("%")[0] for c in FakeZotero.calls]
+    assert vals == ["10", "16", "50", "100"]
+    assert all(c[2] == "Xteink-Progress" for c in FakeZotero.calls)
+    assert library.load_state()["ITEM0001"]["progress"] == 1.0
+
+
+def test_progress_field_can_be_disabled(data_dir, monkeypatch):
+    from xteiro import config, library
+
+    monkeypatch.setenv("XTEIRO_PROGRESS_FIELD", "")
+    config.get.cache_clear()
+    monkeypatch.setattr(library, "Zotero", FakeZotero)
+    FakeZotero.calls = []
+    library.save_state({"ITEM0001": {"title": "T"}})
+    library.record_progress("ITEM0001", 0.5, apply=True, log=lambda *_: None)
+    assert FakeZotero.calls == [] and library.load_state()["ITEM0001"]["progress"] == 0.5
+
+
+def test_cover_is_deterministic_and_sized():
+    import io
+
+    from PIL import Image
+
+    from xteiro.cover import H, W, family_for, render
+
+    a = render("ABCD1234", "A Title: With a Subtitle That Is Long Enough to Wrap", ["Ada Lovelace", "B C", "D E"], "2025")
+    assert a == render("ABCD1234", "A Title: With a Subtitle That Is Long Enough to Wrap", ["Ada Lovelace", "B C", "D E"], "2025")
+    im = Image.open(io.BytesIO(a))
+    assert im.size == (W, H) and im.mode == "L"
+    fams = {family_for(f"K{i:07d}") for i in range(40)}
+    assert len(fams) >= 6  # neighbours should look different

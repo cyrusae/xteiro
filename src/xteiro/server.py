@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from . import config, library, push
 from .zotero import Zotero
-from .clippings import Clip, import_clips, provenance_for_doc
+from .clippings import Clip, forget_device_clip, import_clips, provenance_for_doc
 
 LOCK = threading.Lock()
 SCHEMA = """
@@ -187,11 +187,16 @@ class Handler(BaseHTTPRequestHandler):
                 pct = float(b.get("percentage") or 0)
             except (TypeError, ValueError):
                 pct = 0.0
-            if pct >= 0.999 and (prov := provenance_for_doc(b.get("document", ""))):
+            if prov := provenance_for_doc(b.get("document", "")):
                 try:
-                    library.mark_finished(prov["zotero_item"], self.apply, log=log)
+                    library.record_progress(prov["zotero_item"], pct, self.apply, log=log)
                 except Exception as e:
-                    log(f"finish handling failed for {prov['zotero_item']}: {e}")
+                    log(f"progress update failed for {prov['zotero_item']}: {e}")
+                if pct >= 0.999:
+                    try:
+                        library.mark_finished(prov["zotero_item"], self.apply, log=log)
+                    except Exception as e:
+                        log(f"finish handling failed for {prov['zotero_item']}: {e}")
             return
         if m := re.fullmatch(r"/api/v1/clippings/([^/]+)", url.path):
             if not (u := self.kosync_user()):
@@ -202,6 +207,7 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ clippings
     def put_clippings(self, user: str, document: str, items: list[dict]):
         new: list[Clip] = []
+        gone: list[str] = []
         with LOCK:
             con = db()
             for it in items:
@@ -216,7 +222,8 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("insert or replace into clippings values (?,?,?,?,?,?)",
                             (user, document, cid, next_revision(con), deleted, json.dumps(keep, ensure_ascii=False)))
                 if deleted:
-                    log(f"clipping {cid} deleted on device (Zotero annotation left in place)")
+                    if not cid.startswith(push.ID_PREFIX):
+                        gone.append(cid)
                 elif cid.startswith(push.ID_PREFIX):
                     pass  # came from Zotero in the first place
                 elif "start_offset" in it:
@@ -225,12 +232,17 @@ class Handler(BaseHTTPRequestHandler):
             con.commit()
         self.reply(200, {"accepted": len(items)})
         STATUS["last_sync"] = time.time()
+        prov = provenance_for_doc(document) if (new or gone) else None
         if new:
-            prov = provenance_for_doc(document)
             if prov is None:
                 log(f"{len(new)} clipping(s) for unknown document {document} (not built by xteiro?)")
             else:
                 import_clips(prov, new, self.apply, log=log)
+        for cid in gone:
+            if prov is None or config.get().device_deletes != "delete":
+                log(f"clipping {cid} deleted on device (Zotero left as is; XTEIRO_DEVICE_DELETES=keep)")
+            else:
+                forget_device_clip(prov, cid, self.apply, log=log)
 
     # ------------------------------------------------------------------ Zotero -> device
     _last_pull: dict[str, float] = {}
@@ -411,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
             bits = [", ".join(e.get("collections", [])), e.get("date", "")[:4]]
             if e.get("finished"):
                 bits.insert(0, "finished")
+            elif e.get("progress"):
+                bits.insert(0, f"{round(e['progress'] * 100)}% read")
             elif e.get("read_before"):
                 bits.insert(0, "read before")
             summary = " · ".join(b for b in bits if b)

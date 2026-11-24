@@ -34,6 +34,15 @@ Every *Sync Progress* also brings the book's Zotero highlights and underlines on
 
 ![Zotero highlights rendered on the device](docs/img/zotero-highlights-on-device.png)
 
+### Deleting, progress, covers
+
+- **Deleting on the device**: by default Zotero is left alone. With `XTEIRO_DEVICE_DELETES=delete`, deleting a device-made highlight also deletes the Zotero highlight xteiro created for it. Highlights that already existed in Zotero (linked rather than created) and ones that came from Zotero are never deleted.
+- **Reading progress**: every sync records it (shown in the catalog as "42% read"); it's written to the item's Extra field as `Xteink-Progress: 42% (2026-11-24)` when it moves by 5% or more, on finishing, or on a new day. `XTEIRO_PROGRESS_FIELD=` turns the Zotero write off.
+- **Covers**: each EPUB gets a generated title card: a bold black-and-white pattern (family and parameters picked from the Zotero key, so neighbours differ), a tab with the collection, the title, and author · year. Deterministic, so rebuilds don't change it. Set `XTEIRO_COVER_FONT` to a .ttf on servers without DejaVu/Helvetica.
+- **Rebuilt books** keep their old provenance under `cache/<attachment>/builds/<document id>.json`, so a copy already on the device still syncs correctly after a rebuild.
+
+![Covers](docs/img/covers.png)
+
 ### Tag, collection and "read" disagreeing
 
 Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. Finishing it again re-applies `XTEIRO_ON_FINISH`. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).

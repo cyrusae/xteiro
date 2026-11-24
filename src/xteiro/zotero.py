@@ -184,6 +184,36 @@ class Zotero:
                 for a in self.annotations(attachment_key) if a["type"] == "highlight"]
 
     # ------------------------------------------------------------------ writes
+    def delete_annotation(self, key: str) -> None:
+        if self.cfg.web:
+            try:
+                ver = self.get(f"items/{key}")["version"]
+            except KeyError:
+                return  # already gone
+            r = self.http.delete(f"{self.base}/items/{key}", headers={"If-Unmodified-Since-Version": str(ver)})
+            if r.status_code not in (204, 404):
+                raise RuntimeError(f"HTTP {r.status_code} {r.text[:200]}")
+            return
+        p = subprocess.run(["zotero-cli", "delete", "annotation", key], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError((p.stdout or p.stderr).strip()[:300])
+
+    def set_extra_field(self, item_key: str, field: str, value: str) -> None:
+        """Set one 'Field: value' line in the item's Extra (other lines untouched)."""
+        if self.cfg.web:
+            d = self.get(f"items/{item_key}")["data"]
+            lines = [ln for ln in (d.get("extra") or "").splitlines() if not ln.lower().startswith(field.lower() + ":")]
+            lines.append(f"{field}: {value}")
+            r = self.http.patch(f"{self.base}/items/{item_key}", json={"extra": "\n".join(lines)},
+                                headers={"If-Unmodified-Since-Version": str(d["version"])})
+            if r.status_code not in (200, 204):
+                raise RuntimeError(f"HTTP {r.status_code} {r.text[:200]}")
+            return
+        p = subprocess.run(["zotero-cli", "batch", "--item-keys", item_key, "--set", json.dumps({field: value})],
+                           capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError((p.stdout or p.stderr).strip()[:300])
+
     def retag(self, item_key: str, add: list[str] = (), remove: list[str] = (),
               remove_from: list[str] = ()) -> None:
         """Add/remove tags and leave collections (by key) on a top-level item."""
