@@ -188,18 +188,92 @@ def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int, bo
     return pix.tobytes("png"), pix.width, pix.height, rotate
 
 
+def _block_page(b) -> int:
+    if isinstance(b, Figure):
+        return b.page
+    return next((c.page for c in b.chars if c.page is not None), -1)
+
+
+def _key(t: str) -> str:
+    return "".join(ch for ch in t.lower() if ch.isalnum())
+
+
 def chapters(doc: Doc) -> list[dict]:
-    """Split into spine chapters at h1/h2 headings."""
-    chs: list[dict] = [{"title": "Front matter", "blocks": []}]
+    """Spine chapters. With a usable PDF outline, split where it says (levels 1-2)
+    and keep its full depth for the table of contents; otherwise split at h1/h2."""
+    if len(doc.toc) >= 4:
+        out = chapters_from_outline(doc)
+        if out:
+            return out
+    chs: list[dict] = [{"title": "Front matter", "blocks": [], "nav": []}]
     for b in doc.blocks:
         seen_body = any(isinstance(x, Para) and x.kind == "body" and len(x.text) > 200
                         for c in chs for x in c["blocks"])
         if isinstance(b, Para) and b.kind in ("h1", "h2") and chs[-1]["blocks"] and seen_body:
-            chs.append({"title": b.text, "blocks": []})
+            chs.append({"title": b.text, "blocks": [], "nav": []})
         if isinstance(b, Para) and b.kind == "h1" and len(chs) == 1:
             chs[0]["title"] = b.text
         chs[-1]["blocks"].append(b)
+    for c in chs:
+        c["nav"] = [(1, c["title"], None)]
     return [c for c in chs if c["blocks"]]
+
+
+def chapters_from_outline(doc: Doc) -> list[dict] | None:
+    """Anchor each outline entry to a block (the heading on its page whose text
+    contains the entry's title, else the first block on that page), split the
+    spine at level <= SPLIT entries, and attach every entry as a nav point."""
+    blocks = doc.blocks
+    pages = [_block_page(b) for b in blocks]
+    toc = [(lvl, title.strip(), pg - 1) for lvl, title, pg, *_ in doc.toc if pg >= 1 and title.strip()]
+    split = 2 if sum(1 for t in toc if t[0] == 1) >= 3 else 1
+    anchors: list[tuple[int, int, str]] = []  # block index, level, title
+    pos = 0
+    for lvl, title, pg in toc:
+        k = _key(title)[:40]
+        hit = None
+        for i in range(pos, len(blocks)):
+            if pages[i] > pg + 1:
+                break
+            b = blocks[i]
+            if pages[i] >= pg and isinstance(b, Para) and k and k in _key(b.text[:200]):
+                hit = i
+                break
+        if hit is None:
+            hit = next((i for i in range(pos, len(blocks)) if pages[i] >= pg), None)
+        if hit is None:
+            continue
+        anchors.append((hit, lvl, title))
+        pos = hit
+    if len(anchors) < len(toc) * 0.6:
+        return None  # outline doesn't fit the text: fall back to headings
+    cuts = sorted({0} | {i for i, lvl, _ in anchors if lvl <= split})
+    chs = []
+    for a, b in zip(cuts, cuts[1:] + [len(blocks)]):
+        chunk = blocks[a:b]
+        if not chunk:
+            continue
+        nav = [(lvl, t, blocks[i].id if i != a else None) for i, lvl, t in anchors if a <= i < b]
+        title = nav[0][1] if nav and nav[0][2] is None else ("Front matter" if a == 0 else _block_title(chunk))
+        chs.append({"title": title, "blocks": chunk, "nav": nav or [(split, title, None)]})
+    # A chapter that is only its title page (heading + nothing) merges into the next.
+    merged = []
+    for c in chs:
+        if merged and sum(len(x.text) for x in merged[-1]["blocks"] if isinstance(x, Para)) < 200 \
+                and all(lvl < split for lvl, _, _ in merged[-1]["nav"]):
+            prev = merged.pop()
+            first = c["blocks"][0]
+            c = {"title": prev["title"], "blocks": prev["blocks"] + c["blocks"],
+                 "nav": prev["nav"] + [(lvl, t, bid if bid is not None else first.id) for lvl, t, bid in c["nav"]]}
+        merged.append(c)
+    return merged
+
+
+def _block_title(chunk) -> str:
+    for b in chunk:
+        if isinstance(b, Para) and b.kind in ("h1", "h2", "h3"):
+            return b.text[:80]
+    return "…"
 
 
 def xhtml(title: str, body: str, lang: str) -> str:
@@ -213,7 +287,7 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 6
+BUILDER_VERSION = 8
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:
@@ -285,9 +359,23 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None, label: st
         prov_chapters.append({"spine_index": len(spine) - 1, "href": name, "title": ch["title"], "blocks": prov_blocks})
 
     # Navigation (EPUB3 nav + EPUB2 ncx for older readers).
-    nav_items = '<li><a href="title.xhtml">Title page</a></li>\n' + "\n".join(
-        f'<li><a href="{c["href"]}">{html.escape(c["title"])}</a></li>' for c in prov_chapters
-    )
+    entries = [(1, "Title page", "title.xhtml")]
+    for c, pc in zip(chs, prov_chapters):
+        for lvl, t, bid in c["nav"]:
+            entries.append((lvl, t, pc["href"] + (f"#{bid}" if bid else "")))
+    base = min(lvl for lvl, _, _ in entries)
+    parts, depth = [], base
+    for n, (lvl, t, href) in enumerate(entries):
+        lvl = max(base, min(lvl, depth + 1))  # never jump more than one level deeper
+        if n:
+            if lvl > depth:
+                parts.append("<ol>")
+            else:
+                parts.append("</li>" + "</ol></li>" * (depth - lvl))
+        parts.append(f'<li><a href="{href}">{html.escape(t)}</a>')
+        depth = lvl
+    parts.append("</li>" + "</ol></li>" * (depth - base))
+    nav_items = "\n".join(parts)
     files["nav.xhtml"] = xhtml(
         "Contents", f'<nav epub:type="toc" id="toc"><h2>Contents</h2><ol>\n{nav_items}\n</ol></nav>', lang
     ).encode()

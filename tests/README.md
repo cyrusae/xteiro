@@ -12,4 +12,4 @@ Nothing in the suite writes to Zotero or the real `cache/`; each test gets its o
 
 The corpus PDFs aren't committed. They're found under `ZOTERO_STORAGE/<attachment key>/` or `XTEIRO_TEST_CORPUS/<key>.pdf`; missing ones are skipped.
 
-Current corpus result (builder 5): 100% of words covered exactly on 4 papers, ≥ 99.7% on the rest. The remainder are math glyphs drawn in an order the text layer doesn't follow (e.g. `P̂` drawn as hat-then-letter), which the glyph-overlap check flags but which highlight correctly.
+Current corpus result (builder 8, 10 papers + a 327-page book): word rects exact on 99.7–100%; PDF word coverage ≥ 99.7% (the book 99.99%); Zotero→device round trips exact except in the book’s columned linguistic examples (2631/2692). The remainder are math glyphs drawn in an order the text layer doesn't follow (e.g. `P̂` drawn as hat-then-letter), which the glyph-overlap check flags but which highlight correctly.

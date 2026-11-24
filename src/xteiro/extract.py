@@ -55,6 +55,8 @@ class Figure:
 class Doc:
     blocks: list[Para | Figure]
     body_size: float
+    toc: list = field(default_factory=list)  # PDF outline: [level, title, page (1-based)]
+    page_count: int = 0
 
 
 # --------------------------------------------------------------------------- helpers
@@ -240,9 +242,11 @@ class Line:
         return "".join(c["c"] for sp in sorted(self.spans, key=lambda s: s["bbox"][0]) for c in sp["chars"]).strip()
 
 
-def _page_lines(page, body_size: float) -> list[Line]:
+def _page_lines(page, body_size: float, fixer=None) -> list[Line]:
     W, H = page.rect.width, page.rect.height
     raw = page.get_text("rawdict")
+    if fixer is not None:
+        raw = fixer.fix_rawdict(page, raw)
     lines: list[Line] = []
     for bi, b in enumerate(raw["blocks"]):
         if b["type"] != 0:
@@ -344,6 +348,11 @@ def extract(pdf_path: str) -> Doc:
         for line in page.get_text("text").splitlines():
             _DOC_COMPOUNDS.update(m.lower() for m in re.findall(r"[A-Za-z]+-[A-Za-z]+(?=\W)", line))
 
+    from .pdffix import FontFixer, margin_junk
+
+    fixer = FontFixer(doc)
+    junk = margin_junk(doc, body_size)  # running heads/feet, page numbers, watermarks
+
     out: list[Para | Figure] = []
     cur: Para | None = None
     pending: list[Para | Figure] = []  # footnotes/captions/tables seen mid-paragraph
@@ -363,7 +372,10 @@ def extract(pdf_path: str) -> Doc:
 
     for pno, page in enumerate(doc):
         W, H = page.rect.width, page.rect.height
-        lines = _page_lines(page, body_size)
+        lines = _page_lines(page, body_size, fixer)
+        drop = junk.get(pno, [])
+        if drop:
+            lines = [l for l in lines if not any(_inside(l.bbox, bb, slack=3) or _inside(bb, l.bbox, slack=3) for bb in drop)]
         regs = _regions(page)
         col_x0: dict[str, float] = {}
         col_x1: dict[str, float] = {}
@@ -482,7 +494,10 @@ def extract(pdf_path: str) -> Doc:
     for b in out:  # alt text: drop control codes math fonts emit (not text, not legal XML)
         if isinstance(b, Figure):
             b.alt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", b.alt)
-    return Doc(out, body_size)
+    d = Doc(out, body_size)
+    d.toc = doc.get_toc()
+    d.page_count = len(doc)
+    return d
 
 
 def _para_box(p: Para):

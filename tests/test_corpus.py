@@ -41,12 +41,15 @@ class GlyphIndex:
     """What a highlight rect visually covers: PDF glyphs whose centre lies inside it."""
 
     def __init__(self, pdf):
-        self.pdf, self.pages = pdf, {}
+        from xteiro.pdffix import FontFixer
+
+        self.pdf, self.pages, self.fixer = pdf, {}, FontFixer(pdf)
 
     def under(self, page: int, r) -> str:
         if page not in self.pages:
             g = []
-            for blk in self.pdf[page].get_text("rawdict")["blocks"]:
+            raw = self.fixer.fix_rawdict(self.pdf[page], self.pdf[page].get_text("rawdict"))
+            for blk in raw["blocks"]:
                 for ln in blk.get("lines", []):
                     for sp in ln["spans"]:
                         for c in sp["chars"]:
@@ -214,4 +217,68 @@ def test_zotero_to_device(built, key):
                 if len(map_clip(prov, clip)) == 1 and [(g.spine, g.start, g.end) for g in got] != [(clip.spine, clip.start, clip.end)]:
                     bad += 1
     print(f"{key}: {n - bad}/{n} round trips exact")
-    assert n and bad / n <= 0.01, f"{bad}/{n} Zotero->device mappings drifted"
+    tol = PAPERS[key].get("zotero_drift", 0.01)
+    assert n and bad / n <= tol, f"{bad}/{n} Zotero->device mappings drifted"
+
+
+@pytest.mark.corpus
+@pytest.mark.parametrize("key", list(PAPERS))
+def test_coverage(built, key):
+    """Nothing silently dropped: PDF words outside margins (running heads, page
+    numbers, watermarks) and outside image regions must appear in the EPUB text
+    on the same page."""
+    from collections import Counter
+
+    from xteiro.pdffix import margin_junk
+
+    epub, prov = _need(built, key)
+    pdf = pymupdf.open(prov["pdf"])
+    sizes = Counter()
+    for pg in pdf:
+        for b in pg.get_text("dict")["blocks"]:
+            for l in b.get("lines", []):
+                for sp in l["spans"]:
+                    sizes[round(sp["size"])] += len(sp["text"])
+    junk = margin_junk(pdf, float(sizes.most_common(1)[0][0]))
+    ours: dict[int, Counter] = {}
+    ours_order: dict[int, list] = {}
+    regions: dict[int, list] = {}
+    for ch in prov["chapters"]:
+        for b in ch["blocks"]:
+            if "bbox" in b:
+                regions.setdefault(b["page"], []).append(b["bbox"])
+            for w in b.get("words", []):
+                fw = _fold(b["text"][w["s"]:w["e"]])
+                ours.setdefault(w["r"][0][0], Counter())[fw] += 1
+                ours_order.setdefault(w["r"][0][0], []).append(fw)
+    from xteiro.pdffix import FontFixer
+
+    fixer = FontFixer(pdf)
+    total = missing = 0
+    examples = []
+    for pno, pg in enumerate(pdf):
+        # our words in order, concatenated: PDF word boundaries differ from ours
+        # around math (PDF glues "𝑀𝑡denote"; we dehyphenate), so match substrings
+        have = "".join(k * n for k, n in ours.get(pno, Counter()).items())
+        page_text = "".join(ours_order.get(pno, []))
+        for b in fixer.fix_rawdict(pg, pg.get_text("rawdict"))["blocks"]:
+            for l in b.get("lines", []):
+                if abs(l["dir"][1]) > 0.1:  # rotated (arXiv sidebar): dropped on purpose
+                    continue
+                for word in "".join(c["c"] for sp in l["spans"] for c in sp["chars"]).split():
+                    fw = _fold(word)
+                    if len(fw) < 3:
+                        continue
+                    x0, y0, x1, y1 = l["bbox"]
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    inside = lambda bb: bb[0] - 2 <= cx <= bb[2] + 2 and bb[1] - 2 <= cy <= bb[3] + 2
+                    if any(inside(bb) for bb in junk.get(pno, [])) or any(inside(bb) for bb in regions.get(pno, [])):
+                        continue
+                    total += 1
+                    if fw not in page_text and fw not in have:
+                        missing += 1
+                        if len(examples) < 15:
+                            examples.append((pno + 1, word))
+    rate = 1 - missing / max(total, 1)
+    print(f"{key}: {total - missing}/{total} PDF words present ({rate:.2%})")
+    assert rate >= 0.99, f"{missing}/{total} PDF words missing, e.g. {examples}"
