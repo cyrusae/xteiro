@@ -26,7 +26,8 @@ from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import config, library
+from . import config, library, push
+from .zotero import Zotero
 from .clippings import Clip, import_clips, provenance_for_doc
 
 LOCK = threading.Lock()
@@ -144,6 +145,8 @@ class Handler(BaseHTTPRequestHandler):
             if not (u := self.kosync_user()):
                 return
             cursor, limit = int(q.get("cursor", 0)), max(1, min(int(q.get("limit", 50)), 200))
+            if cursor == 0:  # start of a device sync: bring in Zotero-side annotations first
+                self.pull_zotero_annotations(u, m[1])
             with LOCK:
                 rows = db().execute(
                     "select revision, deleted, item from clippings where user=? and document=? and revision>? "
@@ -214,6 +217,8 @@ class Handler(BaseHTTPRequestHandler):
                             (user, document, cid, next_revision(con), deleted, json.dumps(keep, ensure_ascii=False)))
                 if deleted:
                     log(f"clipping {cid} deleted on device (Zotero annotation left in place)")
+                elif cid.startswith(push.ID_PREFIX):
+                    pass  # came from Zotero in the first place
                 elif "start_offset" in it:
                     new.append(Clip(it["spine"], it["start_offset"], it["end_offset"], it.get("created_at", 0),
                                     cid, it.get("chapter", ""), it.get("text", "")))
@@ -226,6 +231,61 @@ class Handler(BaseHTTPRequestHandler):
                 log(f"{len(new)} clipping(s) for unknown document {document} (not built by xteiro?)")
             else:
                 import_clips(prov, new, self.apply, log=log)
+
+    # ------------------------------------------------------------------ Zotero -> device
+    _last_pull: dict[str, float] = {}
+
+    def pull_zotero_annotations(self, user: str, document: str) -> None:
+        """Mirror the book's Zotero highlights/underlines into the clipping log as
+        'z-<key>' items, so the device downloads them in the same sync. New or
+        moved annotations get a new revision; ones deleted in Zotero become
+        deletions; ones the device deleted stay deleted."""
+        cfg = config.get()
+        if not cfg.push_highlights:
+            return
+        now = time.time()
+        if now - self._last_pull.get(document, 0) < 20:  # the device probes then downloads; one fetch per sync
+            return
+        Handler._last_pull[document] = now
+        prov = provenance_for_doc(document)
+        if prov is None:
+            return
+        try:
+            anns = Zotero(cfg).annotations(prov["zotero_attachment"])
+        except Exception as e:  # Zotero down: sync the rest, try again next time
+            log(f"couldn't read Zotero annotations for {prov['zotero_item']}: {e}")
+            return
+        pushes, missed = push.zotero_clips(prov, anns)
+        want = {p.id: p.item() for p in pushes}
+        added = changed = removed = 0
+        with LOCK:
+            con = db()
+            have = {cid: (deleted, json.loads(item)) for cid, deleted, item in con.execute(
+                "select id, deleted, item from clippings where user=? and document=? and id like ?",
+                (user, document, push.ID_PREFIX + "%"))}
+            for cid, item in want.items():
+                old = have.get(cid)
+                if old is None:
+                    added += 1
+                elif old[0]:
+                    continue  # deleted on the device: respect that
+                elif (old[1]["spine"], old[1]["start_offset"], old[1]["end_offset"]) == (
+                        item["spine"], item["start_offset"], item["end_offset"]):
+                    continue
+                else:
+                    changed += 1
+                    item["created_at"] = old[1].get("created_at", item["created_at"])
+                con.execute("insert or replace into clippings values (?,?,?,?,?,?)",
+                            (user, document, cid, next_revision(con), 0, json.dumps(item, ensure_ascii=False)))
+            for cid, (deleted, item) in have.items():
+                if not deleted and cid not in want and cid[len(push.ID_PREFIX):] not in {a["key"] for a in missed}:
+                    removed += 1
+                    con.execute("insert or replace into clippings values (?,?,?,?,?,?)",
+                                (user, document, cid, next_revision(con), 1, json.dumps(item, ensure_ascii=False)))
+            con.commit()
+        if added or changed or removed or missed:
+            log(f"Zotero -> device {prov['zotero_item']}: +{added} ~{changed} -{removed}"
+                + (f"; {len(missed)} not in the EPUB text (figures/tables/equations)" if missed else ""))
 
     # ------------------------------------------------------------------ OPDS
     # /opds                     navigation: New, By collection, All (+ search)

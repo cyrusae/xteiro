@@ -183,3 +183,35 @@ def test_clip_mapping(built, key):
                 assert _fold(" ".join(h["text"] for h in got)) == _fold(clip.text), (b["id"], clip.text[:80])
                 n += 1
     assert n, "no text spans sampled"
+
+
+@pytest.mark.corpus
+@pytest.mark.parametrize("key", list(PAPERS))
+def test_zotero_to_device(built, key):
+    """Device clip -> Zotero rects -> back to a clip gives the same offsets
+    (what a Zotero-made highlight over the same words would map to)."""
+    from xteiro.clippings import Clip, map_clip, zotero_position
+    from xteiro.push import _word_index, map_annotation
+
+    epub, prov = _need(built, key)
+    pdf = pymupdf.open(prov["pdf"])
+    idx = _word_index(prov)
+    rng = random.Random(f"z:{key}")
+    n = bad = 0
+    for ch in prov["chapters"]:
+        for b in ch["blocks"]:
+            words = b.get("words")
+            if not words or "text" not in b:
+                continue
+            i = rng.randrange(len(words))
+            jx = min(len(words) - 1, i + rng.randrange(0, 10))
+            s, e = words[i]["s"], words[jx]["e"]
+            clip = Clip(ch["spine_index"], b["off"] + s, b["off"] + e, 0, "t", ch["title"], b["text"][s:e])
+            for h in map_clip(prov, clip):
+                rects, _ = zotero_position(pdf, h["page"], h["rects"])
+                got = map_annotation(prov, pdf, {"key": "K", "page_index": h["page"], "rects": rects}, _idx=idx)
+                n += 1
+                if len(map_clip(prov, clip)) == 1 and [(g.spine, g.start, g.end) for g in got] != [(clip.spine, clip.start, clip.end)]:
+                    bad += 1
+    print(f"{key}: {n - bad}/{n} round trips exact")
+    assert n and bad / n <= 0.01, f"{bad}/{n} Zotero->device mappings drifted"

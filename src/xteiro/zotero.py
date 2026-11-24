@@ -158,26 +158,30 @@ class Zotero:
             attachment_md5=att.get("md5", "") or "",
         )
 
+    def annotations(self, attachment_key: str) -> list[dict]:
+        """Text annotations on a PDF attachment: [{key, type, text, comment, color,
+        page_index, rects (PDF user space), modified}]. Works on both APIs."""
+        out = []
+        for a in self.get(f"items/{attachment_key}/children", itemType="annotation"):
+            d = a["data"]
+            if d.get("annotationType") not in ("highlight", "underline"):
+                continue
+            try:
+                pos = json.loads(d.get("annotationPosition") or "{}")
+            except ValueError:
+                continue
+            if "pageIndex" not in pos or not pos.get("rects"):
+                continue
+            out.append({"key": d["key"], "type": d["annotationType"], "text": d.get("annotationText") or "",
+                        "comment": d.get("annotationComment") or "", "color": d.get("annotationColor") or "",
+                        "page_index": pos["pageIndex"], "rects": pos["rects"],
+                        "modified": d.get("dateModified", ""), "tags": [t["tag"] for t in d.get("tags", [])]})
+        return out
+
     def highlights(self, attachment_key: str) -> list[dict]:
         """[{key, page (1-based), text}] for highlights on the attachment."""
-        if self.cfg.web:
-            out = []
-            for a in self.get(f"items/{attachment_key}/children"):
-                d = a["data"]
-                if d.get("itemType") == "annotation" and d.get("annotationType") == "highlight":
-                    pos = json.loads(d.get("annotationPosition") or "{}")
-                    out.append({"key": d["key"], "page": pos.get("pageIndex", -1) + 1,
-                                "text": d.get("annotationText", "")})
-            return out
-        # the local API doesn't list annotations as children; zotero-cli reads them via the DB
-        p = subprocess.run(["zotero-cli", "--json", "annotations", "list", "--item-key", attachment_key],
-                           capture_output=True, text=True)
-        try:
-            data = json.loads(p.stdout)["data"]
-        except Exception:
-            return []
-        return [{"key": a["annotation_key"], "page": int(a["page"]), "text": a.get("text") or ""}
-                for a in data if a.get("type") == "highlight" and str(a.get("page", "")).isdigit()]
+        return [{"key": a["key"], "page": a["page_index"] + 1, "text": a["text"]}
+                for a in self.annotations(attachment_key) if a["type"] == "highlight"]
 
     # ------------------------------------------------------------------ writes
     def retag(self, item_key: str, add: list[str] = (), remove: list[str] = (),

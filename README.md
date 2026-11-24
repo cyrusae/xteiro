@@ -28,6 +28,12 @@ On the X4 (CrossNext):
 - Read, highlight (long-press → drag → *Save quote*), then **… → Sync Progress**. The highlights show up in Zotero tagged `xteink`.
 - Done with a paper? **… → Finish book**, go back into the book, **Sync Progress**. The server sees 100% and (by default) removes the send tag / collection membership and adds `xteink-read`; the next pull drops it from the catalog. Configure with `XTEIRO_ON_FINISH` (`remove`, `keep`, `none`).
 
+### Zotero highlights on the device
+
+Every *Sync Progress* also brings the book's Zotero highlights and underlines onto the device (made on your laptop, or before the book was ever sent). They're mapped from PDF rectangles to EPUB character offsets and drawn like device highlights. Highlights that came from the device aren't echoed back; deleting one on the device keeps it deleted there (Zotero is untouched); deleting it in Zotero removes it from the device on the next sync. Annotations on figures, tables or image equations have no text in the EPUB and are skipped (logged). Turn off with `XTEIRO_PUSH_HIGHLIGHTS=0`.
+
+![Zotero highlights rendered on the device](docs/img/zotero-highlights-on-device.png)
+
 ### Tag, collection and "read" disagreeing
 
 Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. Finishing it again re-applies `XTEIRO_ON_FINISH`. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).

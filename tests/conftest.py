@@ -19,6 +19,7 @@ def data_dir(tmp_path, monkeypatch):
     for var in ("ZOTERO_API_KEY", "ZOTERO_USER_ID", "XTEIRO_SYNC_USER", "XTEIRO_SYNC_PASSWORD",
                 "XTEIRO_COLLECTION", "XTEIRO_PUBLIC_URL"):
         monkeypatch.setenv(var, "")
+    monkeypatch.setenv("XTEIRO_PUSH_HIGHLIGHTS", "0")  # tests that want it turn it on with a fake Zotero
     monkeypatch.setattr(config, "load_dotenv", lambda *a, **k: None)
     config.get.cache_clear()
     yield tmp_path

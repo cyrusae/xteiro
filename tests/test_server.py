@@ -163,3 +163,41 @@ def test_opds_search_and_download(srv):
     assert req(f"{base}/opds/books/K0000004.epub")[0] == 404  # in state, file missing
     st, raw, _ = req(f"{base}/opds/search.xml")
     assert b"{searchTerms}" in raw
+
+
+def test_zotero_annotations_mirrored_to_device(srv, monkeypatch):
+    from xteiro import config, push, server
+
+    base, calls = srv
+    monkeypatch.setenv("XTEIRO_PUSH_HIGHLIGHTS", "1")
+    config.get.cache_clear()
+    anns = [{"key": "AAAA1111"}, {"key": "BBBB2222"}]
+
+    class FakeZotero:
+        def __init__(self, cfg):
+            pass
+
+        def annotations(self, att):
+            return list(anns)
+
+    def fake_clips(prov, annotations):
+        made = [push.Push(a["key"], 1, 10 * i, 10 * i + 5, f"text {a['key']}", "Ch", 1)
+                for i, a in enumerate(annotations, 1)]
+        return made, []
+
+    monkeypatch.setattr(server, "Zotero", FakeZotero)
+    monkeypatch.setattr(server.push, "zotero_clips", fake_clips)
+    url = f"{base}/api/v1/clippings/{DOC}"
+    st, raw, _ = req(f"{url}?cursor=0&limit=50")
+    items = {i["id"]: i for i in j(raw)["items"]}
+    assert set(items) == {"z-AAAA1111", "z-BBBB2222"} and items["z-AAAA1111"]["start_offset"] == 10
+    cur = j(raw)["cursor"]
+    # device deletes one; it must not come back
+    req(url, "PUT", {"items": [{"id": "z-AAAA1111", "deleted": 1}]})
+    # Zotero deletes the other
+    anns.pop()
+    server.Handler._last_pull.clear()
+    st, raw, _ = req(f"{url}?cursor=0&limit=50")
+    final = {i["id"]: i["deleted"] for i in j(raw)["items"]}
+    assert final == {"z-AAAA1111": 1, "z-BBBB2222": 1}
+    assert calls["import"] == []  # nothing from Zotero is echoed back into Zotero

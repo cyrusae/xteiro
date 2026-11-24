@@ -23,6 +23,7 @@ Everything that differs between "on my laptop" and "on the homelab" lives here.
                          blue, purple, magenta, orange, gray) or #rrggbb (default yellow)
   XTEIRO_SKIP_FINISHED   "1" to leave out items carrying XTEIRO_FINISHED_TAG even if they are
                          tagged/in the collection (default: selection wins, see README)
+  XTEIRO_PUSH_HIGHLIGHTS "0" to stop sending Zotero highlights/underlines to the device (default on)
   XTEIRO_SYNC_USER / XTEIRO_SYNC_PASSWORD   credentials the device uses (sync + OPDS)
   XTEIRO_PUBLIC_URL      how the device reaches the server, for OPDS links (optional)
 """
@@ -60,6 +61,7 @@ class Config:
     finished_tag: str
     annotation_tag: str
     highlight_color: str
+    push_highlights: bool
     skip_finished: bool
     sync_user: str | None
     sync_password: str | None
@@ -122,6 +124,7 @@ def get() -> Config:
         finished_tag=e("XTEIRO_FINISHED_TAG", "xteink-read"),
         annotation_tag=e("XTEIRO_ANNOTATION_TAG") or "xteink",
         highlight_color=parse_color(e("XTEIRO_HIGHLIGHT_COLOR") or "yellow"),
+        push_highlights=(e("XTEIRO_PUSH_HIGHLIGHTS") or "1").lower() not in ("0", "false", "no", "off"),
         skip_finished=(e("XTEIRO_SKIP_FINISHED") or "").lower() in ("1", "true", "yes", "on"),
         sync_user=e("XTEIRO_SYNC_USER") or None,
         sync_password=e("XTEIRO_SYNC_PASSWORD") or None,

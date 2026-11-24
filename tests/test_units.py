@@ -169,3 +169,44 @@ def test_on_finish_validated(data_dir, monkeypatch):
     config.get.cache_clear()
     with pytest.raises(SystemExit):
         config.get()
+
+
+# ---------------------------------------------------------------- Zotero -> device
+def _pdf_and_prov():
+    import pymupdf
+
+    doc = pymupdf.open()
+    doc.new_page(width=600, height=800)
+    return doc, PROV
+
+
+def _zotero_rects(doc, page, rects):
+    import pymupdf
+
+    inv = ~doc[page].transformation_matrix
+    return [list(pymupdf.Rect(r) * inv) for r in rects]
+
+
+def test_push_maps_zotero_rects_to_offsets():
+    from xteiro.push import map_annotation
+
+    doc, prov = _pdf_and_prov()
+    # Zotero highlight over "beta" and the first half of "gamma-delta" on page 0
+    ann = {"key": "ABCD1234", "page_index": 0, "rects": _zotero_rects(doc, 0, [[34, 9, 91, 21]])}
+    (p,) = map_annotation(prov, doc, ann, created=7)
+    assert (p.spine, p.start, p.end) == (2, 1 + 6, 1 + 23)
+    assert p.text == "beta gamma-\u200bdelta"
+    item = p.item()
+    assert item["id"] == "z-ABCD1234" and item["start_offset"] == 7 and item["end_offset"] == 24
+    # fields the firmware's decode() insists on
+    for k in ("revision",) if False else ("spine", "start_page", "end_page", "pages", "start_word", "end_word",
+                                           "words", "created_at", "layout_signature", "text"):
+        assert k in item
+
+
+def test_push_ignores_barely_touched_words():
+    from xteiro.push import map_annotation
+
+    doc, prov = _pdf_and_prov()
+    ann = {"key": "K", "page_index": 0, "rects": _zotero_rects(doc, 0, [[28, 9, 40, 21]])}  # sliver of alpha, 25% of beta
+    assert map_annotation(prov, doc, ann) == []
