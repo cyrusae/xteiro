@@ -45,6 +45,8 @@ h2 { font-size: 1.2em; margin: 1em 0 0.3em; }
 h3 { font-size: 1.05em; margin: 0.8em 0 0.2em; }
 p { margin: 0 0 0.6em; }  /* alignment left to the reader setting (Left suits monospace) */
 p.meta { text-align: center; font-style: italic; margin: 0; }
+div.pubmeta { margin-top: 2em; font-size: 0.75em; }
+p.pubmeta { margin: 0.2em 0; text-indent: 0; }
 p.fn, p.cap { font-size: 0.85em; }
 p.fn { margin-left: 1em; }
 hr.fn { width: 30%; margin: 1em 0 0.5em; text-align: left; }
@@ -169,7 +171,9 @@ def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int, bo
     portrait screen are rotated 90° counter-clockwise (book convention: turn the
     device clockwise to read) and rendered at exactly the device size."""
     page = pdf[f.page]
-    r = pymupdf.Rect(f.bbox) + (-3, -4, 3, 4)
+    # equations/glosses are bounded by text rows (which include ascenders and
+    # descenders): little vertical padding, or neighbouring lines bleed in
+    r = pymupdf.Rect(f.bbox) + ((-3, -1, 3, 1) if f.kind == "equation" else (-3, -4, 3, 4))
     r &= page.rect
     if r.is_empty or r.width < 2 or r.height < 2:  # degenerate region: render a blank sliver
         r = pymupdf.Rect(page.rect.x0, page.rect.y0, page.rect.x0 + 4, page.rect.y0 + 4)
@@ -188,6 +192,29 @@ def render_figure(pdf: pymupdf.Document, f: Figure) -> tuple[bytes, int, int, bo
         m = m.prerotate(-90)  # counter-clockwise: table top faces the left edge
     pix = page.get_pixmap(matrix=m, clip=r, colorspace=pymupdf.csGRAY)
     return pix.tobytes("png"), pix.width, pix.height, rotate
+
+
+_META_LABEL = re.compile(r"^\*?[A-Z][A-Za-z -]{1,30}:|^(Received|Accepted|Published|Revised|doi|https?://|ISSN|©)", re.I)
+
+
+def _meta_paras(lines: list[str]) -> list[str]:
+    """Join publisher-metadata lines into short paragraphs: a new one at each
+    'Label:' / Received / doi line; a bare label ('Edited by:') takes the next lines."""
+    out: list[str] = []
+    for ln in (x.strip() for x in lines):
+        if not ln:
+            continue
+        if not out or _META_LABEL.match(ln):
+            out.append(ln)
+        else:
+            out[-1] = (out[-1][:-1] if out[-1].endswith("-") else out[-1] + " ") + ln
+    seen, uniq = set(), []
+    for p in out:  # cover sheet + masthead often repeat the DOI
+        k = re.sub(r"\W", "", p.lower())
+        if k not in seen:
+            seen.add(k)
+            uniq.append(p)
+    return uniq
 
 
 def _block_page(b) -> int:
@@ -228,7 +255,11 @@ def chapters_from_outline(doc: Doc) -> list[dict] | None:
     blocks = doc.blocks
     pages = [_block_page(b) for b in blocks]
     toc = [(lvl, title.strip(), pg - 1) for lvl, title, pg, *_ in doc.toc if pg >= 1 and title.strip()]
-    split = 2 if sum(1 for t in toc if t[0] == 1) >= 3 else 1
+    # shallowest level that gives >= 3 chapters (a paper's outline often has the
+    # title alone at level 1); books split one level deeper (sections, not parts)
+    levels = sorted({t[0] for t in toc})
+    base = next((L for L in levels if sum(1 for t in toc if t[0] <= L) >= 3), levels[-1])
+    split = base + 1 if doc.page_count > 40 and base + 1 in levels else base
     anchors: list[tuple[int, int, str]] = []  # block index, level, title
     pos = 0
     for lvl, title, pg in toc:
@@ -289,7 +320,7 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 9
+BUILDER_VERSION = 10
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:
@@ -315,6 +346,10 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None, label: st
         meta_bits.append(f'<p class="meta">{html.escape(venue)}</p>')
     if item.doi:
         meta_bits.append(f'<p class="meta">doi:{html.escape(item.doi)}</p>')
+    if doc.meta:
+        meta_bits.append('<div class="pubmeta"><p class="meta"><b>From the PDF</b></p>'
+                         + "".join(f'<p class="pubmeta">{html.escape(xml_safe(m))}</p>' for m in _meta_paras(doc.meta))
+                         + "</div>")
     files["title.xhtml"] = xhtml(item.title, "\n".join(meta_bits), lang).encode()
     manifest.append(("title", "title.xhtml", "application/xhtml+xml"))
     spine.append("title")
@@ -473,6 +508,7 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None, label: st
         "clipping_header": f"{item.title} ({', '.join(item.creators)})",
         "built": now,
         "chapters": prov_chapters,
+        "meta_boxes": {str(k): v for k, v in doc.meta_boxes.items()},
     }
     pdir = config.get().cache / attachment_key
     pdir.mkdir(parents=True, exist_ok=True)

@@ -57,6 +57,8 @@ class Doc:
     body_size: float
     toc: list = field(default_factory=list)  # PDF outline: [level, title, page (1-based)]
     page_count: int = 0
+    meta: list[str] = field(default_factory=list)  # publisher furniture moved off the reading path
+    meta_boxes: dict = field(default_factory=dict)  # page -> [bbox] of that furniture
 
 
 # --------------------------------------------------------------------------- helpers
@@ -320,6 +322,13 @@ def _regions(page) -> list[list]:
             regs.append(["figure", r, []])
     try:
         for t in page.find_tables().tables:
+            # a ruled box around prose (Elsevier's article-info/abstract frame) isn't a table
+            txt = page.get_textbox(t.bbox)
+            words = txt.split()
+            digits = sum(ch.isdigit() for ch in txt) / max(len(txt), 1)
+            longest = max((len(x) for x in txt.splitlines()), default=0)
+            if len(words) > 80 and digits < 0.08 and longest > 60:
+                continue
             regs.append(["table", list(t.bbox), []])
     except Exception:
         pass
@@ -328,6 +337,43 @@ def _regions(page) -> list[list]:
         if (r[2] - r[0]) > 40 and (r[3] - r[1]) > 25 and not any(_inside(r, q[1]) for q in regs):
             regs.append(["figure", r, []])
     return regs
+
+
+_SECNUM = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+\S")
+
+
+def _smallcaps_heading(l, txt: str) -> str | None:
+    """'h2'/'h3' for a numbered heading set in capitals/small caps, else None."""
+    m = _SECNUM.match(txt)
+    # letter-spaced caps double the length: judge length without the tracking spaces
+    if not m or len(re.sub(r"(?<=\S) (?=\S)", "", txt)) > 110 or txt.rstrip().endswith((".", ",", ";")):
+        return None
+    letters = [c for c in txt[m.end() - 1:] if c.isalpha()]
+    if len(letters) < 3 or sum(c.isupper() for c in letters) < 0.9 * len(letters):
+        return None
+    return "h2" if m.group(1).count(".") == 0 else "h3"
+
+
+def _unspace_letters(chars: list) -> list:
+    """Letter-spaced caps ('I N T R O D U C T I O N', 'O N E V E R B'): every letter is
+    followed by a narrow gap; real word breaks are wider. Keep only the wide gaps."""
+    gaps = []
+    for k in range(1, len(chars) - 1):
+        a, b = chars[k - 1], chars[k + 1]
+        if chars[k].c == " " and a.bbox and b.bbox and a.c.isalpha() and b.c.isalpha():
+            gaps.append(b.bbox[0] - a.bbox[2])
+    if len(gaps) < 3:
+        return chars
+    tight = sorted(gaps)[len(gaps) // 4]  # inter-letter tracking
+    out = []
+    for k, ch in enumerate(chars):
+        if ch.c == " " and 0 < k < len(chars) - 1:
+            a, b = chars[k - 1], chars[k + 1]
+            if a.bbox and b.bbox and (a.c.isalpha() or a.c in "’'") and b.c.isalpha() \
+                    and (b.bbox[0] - a.bbox[2]) < tight * 1.6 + 0.3:
+                continue
+        out.append(ch)
+    return out
 
 
 def _cluster(rects: list[tuple], gap: float) -> list[list[float]]:
@@ -365,6 +411,103 @@ def _grow(box: list[float], lines: list, W: float, dx: float, dy: float) -> tupl
                 box = [min(box[0], x0), min(box[1], y0), max(box[2], x1), max(box[3], y1)]
                 changed = True
     return box, texts
+
+
+def _ragged(ws) -> bool:
+    """Word gaps padded out to columns: several gaps well above the line's
+    narrowest (justified prose stretches all gaps about equally)."""
+    ws = sorted(ws, key=lambda w: w[0])
+    gaps = [b[0] - a[2] for a, b in zip(ws, ws[1:])]
+    if len(gaps) < 2:
+        return False
+    lo = max(min(gaps), 1.0)
+    return sum(g > 2.2 * lo + 2 for g in gaps) >= 2
+
+
+def _gloss_regions(page) -> list[list]:
+    """Interlinear glosses: consecutive lines whose words line up in columns
+    (source / morpheme gloss). Reflowing them destroys the alignment, so they
+    become images. Prose lines share at most their first word's x position."""
+    # rows by baseline across blocks (MuPDF splits a gloss row into fragments),
+    # and within one text column (a gap > 30pt separates columns)
+    rowsd: dict[int, list] = {}
+    for w in page.get_text("words"):
+        key = next((k for k in rowsd if abs(k - w[3]) < 3), round(w[3]))
+        rowsd.setdefault(key, []).append(w)
+    # two-column page: plenty of text lines on each side of the centre, few crossing it
+    mid = page.rect.width / 2
+    tl = [l["bbox"] for b in page.get_text("dict")["blocks"] for l in b.get("lines", [])]
+    left = sum(1 for b in tl if b[2] < mid)
+    right = sum(1 for b in tl if b[0] > mid)
+    two_col = left > 8 and right > 8 and min(left, right) > 0.3 * len(tl)
+    lines = []
+    for k in sorted(rowsd):
+        ws = sorted(rowsd[k], key=lambda w: w[0])
+        cur = [ws[0]]
+        for w in ws[1:]:
+            if w[0] - cur[-1][2] > 30 or (two_col and w[0] - cur[-1][2] > 8
+                                           and cur[-1][2] <= mid + 4 and w[0] >= mid - 4):
+                lines.append(cur)
+                cur = []
+            cur.append(w)
+        lines.append(cur)
+    # dot leaders (a printed table of contents) align too; they aren't glosses
+    lines = [ws for ws in lines if sum(w[4] == "." for w in ws) < 4]
+    starts = [sorted({round(w[0]) for w in ws}) for ws in lines]
+    boxes = [(min(w[0] for w in ws), min(w[1] for w in ws), max(w[2] for w in ws), max(w[3] for w in ws))
+             for ws in lines]
+    hits = []
+    for i in range(len(lines) - 1):
+        a, b = starts[i], starts[i + 1]
+        ba, bb = boxes[i], boxes[i + 1]
+        if not (0 < bb[1] - ba[3] < 6) or len(a) < 3 or len(b) < 3:
+            continue
+        shared = sum(1 for x in a[1:] if any(abs(x - y) <= 1.5 for y in b[1:]))
+        # aligned *identical* words = parallel list items ("1. The original ... / 2. The original ...")
+        wa = {round(w[0]): w[4] for w in lines[i]}
+        same = sum(1 for w in lines[i + 1] if any(abs(round(w[0]) - x) <= 1.5 and wa[x] == w[4] for x in wa))
+        if same >= 0.5 * max(1, shared):
+            continue
+        if shared >= 3 and shared >= 0.6 * (min(len(a), len(b)) - 1) and (_ragged(lines[i]) or _ragged(lines[i + 1]) or shared >= 5):
+            hits.append(i)
+    regs = []
+    for i in hits:
+        box = [min(boxes[i][0], boxes[i + 1][0]), boxes[i][1], max(boxes[i][2], boxes[i + 1][2]), boxes[i + 1][3]]
+        if regs and box[1] - regs[-1][1][3] < 14 and abs(box[0] - regs[-1][1][0]) < 60:
+            r = regs[-1][1]
+            regs[-1][1] = [min(r[0], box[0]), r[1], max(r[2], box[2]), max(r[3], box[3])]
+        else:
+            regs.append(["equation", box, []])
+    # sub-examples (a)/(b) of one numbered example, separated by translation lines,
+    # become one image: merge regions less than ~3 rows apart
+    merged: list[list] = []
+    for r in regs:
+        if merged and 0 <= r[1][1] - merged[-1][1][3] < 36 and abs(r[1][0] - merged[-1][1][0]) < 80:
+            m = merged[-1][1]
+            merged[-1][1] = [min(m[0], r[1][0]), m[1], max(m[2], r[1][2]), max(m[3], r[1][3])]
+        else:
+            merged.append(r)
+    regs = merged
+    # the free translation line ('...') right below belongs with it; aligned
+    # columns of numbers are an unruled table rather than a gloss
+    for r in regs:
+        txt = page.get_textbox(pymupdf.Rect(r[1]))
+        if sum(c.isdigit() for c in txt) > 0.15 * max(1, sum(not c.isspace() for c in txt)):
+            r[0] = "table"
+        quoted = False
+        for ws, bx in zip(lines, boxes):  # rows are in reading order
+            t = " ".join(w[4] for w in ws)
+            if r[1][1] - 1 <= bx[1] and bx[3] <= r[1][3] + 1 and bx[0] >= r[1][0] - 2:
+                if t[:1] in "‘'\"“#" or "‘" in t[:3]:  # a translation already inside the region
+                    quoted = not t.rstrip().endswith(("’", "'", "”", '"', ")"))
+                continue
+            starts_quote = t[:1] in "‘'\"“#"
+            continues = quoted and bx[0] >= r[1][0] - 2 and not re.match(r"\(?[a-z0-9]{1,3}[.)]\s", t)
+            if 0 <= bx[1] - r[1][3] < 6 and (starts_quote or continues):
+                # translation line, or the wrapped continuation of one
+                r[1] = [min(r[1][0], bx[0]), r[1][1], max(r[1][2], bx[2]), bx[3]]
+                quoted = not t.rstrip().endswith(("’", "'", "”", '"', ")"))
+    return regs
 
 
 def _diagram_regions(page, lines: list, pieces: list[tuple]) -> list[list]:
@@ -448,6 +591,12 @@ def extract(pdf_path: str) -> Doc:
 
     fixer = FontFixer(doc)
     junk = margin_junk(doc, body_size)  # running heads/feet, page numbers, watermarks
+    from . import frontmatter as fm
+
+    cover = {0} if len(doc) > 1 and fm.is_cover(doc[0].get_text()) else set()
+    first_content = 1 if cover else 0
+    meta: list[str] = []
+    meta_boxes: dict[int, list] = {}
 
     out: list[Para | Figure] = []
     cur: Para | None = None
@@ -472,8 +621,32 @@ def extract(pdf_path: str) -> Doc:
         drop = junk.get(pno, [])
         if drop:
             lines = [l for l in lines if not any(_inside(l.bbox, bb, slack=3) or _inside(bb, l.bbox, slack=3) for bb in drop)]
+        if pno in cover:
+            meta.extend(l.text for l in lines)
+            meta_boxes[pno] = [list(page.rect)]
+            continue
+        if pno == first_content:
+            mi = fm.meta_lines(lines, body_size, H)
+            if mi:
+                meta.extend(lines[i].text for i in sorted(mi, key=lambda i: (lines[i].bbox[0] > W / 2, lines[i].bbox[1])))
+                meta_boxes.setdefault(pno, []).extend(list(lines[i].bbox) for i in mi)
+                lines = [l for i, l in enumerate(lines) if i not in mi]
         regs = _regions(page)
-        for r in _diagram_regions(page, lines, fixer.delims.get(pno, [])):
+        if pno == first_content:
+            body_ys = [l.bbox[1] for l in lines if l.size >= body_size - 0.5]
+            first_y = min(body_ys) if body_ys else H
+            keep = []
+            for r in regs:
+                inner = page.get_textbox(r[1])
+                if fm.masthead_region(r[1], lines, H, first_y) or len(fm.META_RE.findall(inner)) >= 2:
+                    if inner.strip():
+                        meta.append(" ".join(inner.split()))
+                    meta_boxes.setdefault(pno, []).append(list(r[1]))
+                    lines = [l for l in lines if not _inside(l.bbox, r[1])]
+                else:
+                    keep.append(r)
+            regs = keep
+        for r in _diagram_regions(page, lines, fixer.delims.get(pno, [])) + _gloss_regions(page):
             if any(_inside(r[1], q[1]) for q in regs):
                 continue
             touching = [q for q in regs if _inside(q[1], r[1], slack=6) or (
@@ -533,9 +706,21 @@ def extract(pdf_path: str) -> Doc:
             while chars and chars[-1].c == " ":
                 chars.pop()
 
-            # Headings.
-            if boldf > 0.9 and len(txt) < 120 and not txt.endswith("."):
-                kind = "h1" if l.size > body_size + 3 else "h2" if l.size > body_size + 0.5 else "h3"
+            # Headings: bold lines, or numbered small-caps lines ("1. INTRODUCTION",
+            # set as "1. I N T R O D U C T I O N" in letter-spaced small caps).
+            sc = _smallcaps_heading(l, txt)
+            if (not sc and cur is not None and cur.kind in ("h2", "h3") and last_line is not None
+                    and last_page == pno and 0 <= l.bbox[1] - last_line.bbox[3] < 8
+                    and re.fullmatch(r"(?:[A-Z’'’:,\-] ?)+", txt) and len(txt) < 120):
+                cur.chars = _join(cur.chars, _unspace_letters(chars))
+                last_line = l
+                continue
+            if (boldf > 0.9 and len(txt) < 120 and not txt.endswith(".")) or sc:
+                if sc:
+                    chars = _unspace_letters(chars)
+                    kind = sc
+                else:
+                    kind = "h1" if l.size > body_size + 3 else "h2" if l.size > body_size + 0.5 else "h3"
                 if cur is not None and cur.kind == kind and last_line is not None and l.bbox[1] - last_line.bbox[3] < 6:
                     cur.chars = _join(cur.chars, chars)
                 else:
@@ -600,6 +785,8 @@ def extract(pdf_path: str) -> Doc:
         if isinstance(b, Figure):
             b.alt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", b.alt)
     d = Doc(out, body_size)
+    d.meta = [m for m in meta if m.strip()]
+    d.meta_boxes = meta_boxes
     d.toc = doc.get_toc()
     d.page_count = len(doc)
     return d

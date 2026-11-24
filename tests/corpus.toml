@@ -60,3 +60,27 @@ must_not = ["DRAFT", "9x[", "8x[", "he,ti"]
 # Linguistic examples/glosses are laid out in columns our reading order doesn't
 # follow; a line-wide Zotero highlight there pulls in neighbouring words.
 zotero_drift = 0.05
+
+[papers.JUSY7TSV]
+title = "Bender et al. 2015, Lady Liberty and Godfather Death (Taylor & Francis)"
+exercises = "publisher cover sheet (To cite this article / Download by / Full Terms) -> title-page metadata; Correspondence footnote on first page; outline with title-only level 1"
+must = ["Mother Nature, Lady Liberty"]
+must_not = ["To cite this article", "Download by", "Full Terms", "Article views", "Correspondence should be addressed"]
+
+[papers.WQYU59VH]
+title = "Beavers, Levin & Tham 2010, The typology of motion expressions revisited (J. Linguistics)"
+exercises = "no outline; numbered headings in letter-spaced small caps (one wrapping onto two lines); interlinear glosses (aligned word columns -> images)"
+must = ["ENCODING DIRECTED MOTION WITH ONE VERB ONLY", "MORPHOLEXICAL AND MORPHOSYNTACTIC RESOURCES"]
+must_not = ["E N C O D I N G", "First published online", "I am entered in the house"]
+
+[papers.BNA5VUKU]
+title = "Elpers, Jensen & Holmes 2022, Registered replication of Phillips and Boroditsky (Elsevier JML)"
+exercises = "Elsevier masthead (logo, journal banner, cover thumbnail); ruled article-info/abstract box that table detection mistook for a table; doi/received/copyright footer"
+must = ["Many languages assign nouns to grammatical gender"]
+must_not = ["Contents lists available", "All rights reserved", "Received 31 December 2020", "Corresponding author"]
+
+[papers.Z5GKVKKH]
+title = "Kurpicz-Briki & Leoni 2021, A World Full of Stereotypes? (Frontiers)"
+exercises = "Frontiers first page: sidebar column of Edited by / Reviewed by / Correspondence / Specialty section / Received-Accepted / Citation; numbered caps headings"
+must = ["Algorithms and data-based applications are highly sensitive"]
+must_not = ["Edited by", "Reviewed by", "Specialty section", "Citation:", "Accepted: 08 April 2021"]

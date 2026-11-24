@@ -240,6 +240,9 @@ def test_coverage(built, key):
                 for sp in l["spans"]:
                     sizes[round(sp["size"])] += len(sp["text"])
     junk = margin_junk(pdf, float(sizes.most_common(1)[0][0]))
+    # publisher furniture moved to the title page on purpose (cover sheet, masthead, sidebar)
+    for pg_s, boxes in prov.get("meta_boxes", {}).items():
+        junk.setdefault(int(pg_s), []).extend(boxes)
     ours: dict[int, Counter] = {}
     ours_order: dict[int, list] = {}
     regions: dict[int, list] = {}
