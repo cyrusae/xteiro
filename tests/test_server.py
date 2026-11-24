@@ -1,0 +1,165 @@
+"""The device-facing HTTP server: KOSync progress, clipping sync, OPDS, finish hook.
+Runs a real server on a free port with an isolated data dir; Zotero is never called
+(import/finish hooks are replaced with recorders)."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import urllib.error
+import urllib.request
+import xml.dom.minidom
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+DOC = "0123456789abcdef0123456789abcdef"
+
+
+@pytest.fixture
+def srv(data_dir, monkeypatch):
+    from xteiro import config, library, server
+
+    calls = {"import": [], "finished": []}
+    prov = {"zotero_item": "ITEM0001", "zotero_attachment": "ATT00001"}
+    monkeypatch.setattr(server, "provenance_for_doc", lambda d: prov if d == DOC else None)
+    monkeypatch.setattr(server, "import_clips", lambda p, clips, apply, log=print: calls["import"].append(clips))
+    monkeypatch.setattr(library, "mark_finished", lambda key, apply, log=print: calls["finished"].append(key))
+    state = {f"K{i:07d}": {"title": f"Paper {i:02d}", "creators": [f"Author {i}"], "date": "2025",
+                           "collections": ["Even" if i % 2 == 0 else "Odd"], "epub": f"p{i}.epub",
+                           "built": "2026-11-01T00:00:00Z", "added": f"2026-11-{1 + i % 28:02d}T00:00:00Z",
+                           "abstract": "about metaphors" if i == 3 else ""}
+             for i in range(45)}
+    config.get().library_dir.mkdir(parents=True)
+    (config.get().library_dir / "p3.epub").write_bytes(b"PK fake epub")
+    library.save_state(state)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    server.Handler.apply = False
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    yield base, calls
+    httpd.shutdown()
+
+
+def req(url, method="GET", body=None, headers=None):
+    h = {"x-auth-user": "u", "x-auth-key": hashlib.md5(b"pw").hexdigest(), **(headers or {})}
+    data = json.dumps(body).encode() if body is not None else None
+    if data:
+        h["Content-Type"] = "application/json"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers=h)) as r:
+            raw = r.read()
+            return r.status, raw, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), dict(e.headers)
+
+
+def j(raw):
+    return json.loads(raw) if raw else None
+
+
+def test_kosync_progress_roundtrip(srv):
+    base, calls = srv
+    assert req(f"{base}/users/auth")[0] == 200
+    assert req(f"{base}/syncs/progress/{DOC}")[0] == 204
+    st, raw, _ = req(f"{base}/syncs/progress", "PUT", {"document": DOC, "progress": "/body/p[3]", "percentage": 0.4})
+    assert st == 200
+    st, raw, _ = req(f"{base}/syncs/progress/{DOC}")
+    assert st == 200 and j(raw)["percentage"] == 0.4
+    assert calls["finished"] == []
+
+
+def test_finish_detected_at_100_percent(srv):
+    base, calls = srv
+    req(f"{base}/syncs/progress", "PUT", {"document": DOC, "percentage": 1})
+    req(f"{base}/syncs/progress", "PUT", {"document": "unknown-doc", "percentage": 1})
+    assert calls["finished"] == ["ITEM0001"]
+
+
+def test_clipping_sync_protocol(srv):
+    base, calls = srv
+    url = f"{base}/api/v1/clippings/{DOC}"
+    st, raw, _ = req(f"{url}?cursor=0&limit=1&format=reader")
+    assert st == 200 and j(raw) == {"sync_version": 2, "cursor": 0, "more": False, "items": []}
+    item = {"id": "c1", "spine": 1, "start_page": 0, "end_page": 0, "pages": 1, "start_word": 0, "end_word": 1,
+            "words": 2, "chapter": "Intro", "text": "two words", "created_at": 5, "layout_signature": 0,
+            "start_offset": 100, "end_offset": 109}
+    st, raw, _ = req(url, "PUT", {"items": [item, {**item, "id": "c2", "start_offset": 200, "end_offset": 209}]})
+    assert st == 200 and j(raw) == {"accepted": 2}
+    (clips,) = calls["import"]
+    assert [(c.spine, c.start, c.end, c.text) for c in clips] == [(1, 100, 109, "two words"), (1, 200, 209, "two words")]
+    # paging by revision cursor, the way the device downloads (limit=1)
+    st, raw, _ = req(f"{url}?cursor=0&limit=1")
+    page1 = j(raw)
+    assert page1["more"] is True and page1["items"][0]["id"] == "c1" and page1["items"][0]["deleted"] == 0
+    st, raw, _ = req(f"{url}?cursor={page1['cursor']}&limit=1")
+    assert j(raw)["items"][0]["id"] == "c2" and j(raw)["more"] is False
+    # deletion keeps the body (other devices still need to decode it) and bumps the revision
+    req(url, "PUT", {"items": [{"id": "c1", "deleted": 1}]})
+    st, raw, _ = req(f"{url}?cursor={page1['cursor'] + 1}&limit=5")
+    (gone,) = j(raw)["items"]
+    assert gone["id"] == "c1" and gone["deleted"] == 1 and gone["text"] == "two words"
+    assert len(calls["import"]) == 1  # deletions don't import anything
+
+
+def test_auth_enforced_when_configured(srv, monkeypatch):
+    from xteiro import config
+
+    base, _ = srv
+    monkeypatch.setenv("XTEIRO_SYNC_USER", "u")
+    monkeypatch.setenv("XTEIRO_SYNC_PASSWORD", "pw")
+    config.get.cache_clear()
+    assert req(f"{base}/users/auth")[0] == 200
+    assert req(f"{base}/users/auth", headers={"x-auth-key": "nope"})[0] == 401
+    assert req(f"{base}/opds")[0] == 401
+    good = "Basic " + base64.b64encode(b"u:pw").decode()
+    assert req(f"{base}/opds", headers={"Authorization": good})[0] == 200
+
+
+def _feed(base, path):
+    st, raw, hdr = req(base + path)
+    assert st == 200, path
+    dom = xml.dom.minidom.parseString(raw)  # must be well-formed
+    entries = dom.getElementsByTagName("entry")
+    titles = [e.getElementsByTagName("title")[0].firstChild.data for e in entries]
+    links = {ln.getAttribute("rel"): ln.getAttribute("href") for ln in dom.documentElement.childNodes
+             if getattr(ln, "tagName", "") == "link"}
+    return titles, links, hdr, entries
+
+
+def test_opds_navigation_and_paging(srv):
+    base, _ = srv
+    titles, links, hdr, entries = _feed(base, "/opds")
+    assert titles == ["New", "By collection", "All"]
+    assert "kind=navigation" in hdr["Content-Type"]
+    assert links["search"].endswith("/opds/search.xml")
+    # All: 45 papers, 20 per page, A-Z
+    t1, l1, _, _ = _feed(base, "/opds/all")
+    assert len(t1) == 20 and t1 == sorted(t1) and "next" in l1 and "previous" not in l1
+    t3, l3, _, _ = _feed(base, "/opds/all?page=3")
+    assert len(t3) == 5 and "next" not in l3 and "previous" in l3
+    # collections
+    tc, _, _, _ = _feed(base, "/opds/collections")
+    assert tc == ["Even (23)", "Odd (22)"]
+    te, _, _, _ = _feed(base, "/opds/collection/Odd")
+    assert len(te) == 20 and all(int(t.split()[-1]) % 2 for t in te)
+
+
+def test_opds_search_and_download(srv):
+    base, _ = srv
+    t, _, _, entries = _feed(base, "/opds/search?q=metaphors")
+    assert t == ["Paper 03"]  # abstract match
+    t, _, _, _ = _feed(base, "/opds/search?q=author%2007")
+    assert t == ["Paper 07"]
+    acq = [ln for ln in entries[0].getElementsByTagName("link") if ln.getAttribute("rel") == "http://opds-spec.org/acquisition"]
+    assert acq and acq[0].getAttribute("type") == "application/epub+zip"
+    href = acq[0].getAttribute("href")
+    st, raw, hdr = req(href)
+    assert st == 200 and raw == b"PK fake epub" and hdr["Content-Type"] == "application/epub+zip"
+    assert req(f"{base}/opds/books/K0000004.epub")[0] == 404  # in state, file missing
+    st, raw, _ = req(f"{base}/opds/search.xml")
+    assert b"{searchTerms}" in raw

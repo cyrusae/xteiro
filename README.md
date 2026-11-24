@@ -75,3 +75,7 @@ Verified in the CrossNext simulator: build → open → highlight → Wi-Fi sync
 - Limits: 1024 clippings/book on the X4 Pro (ESP32-S3), 4 KiB per clipping, selections ≤ 3 pages / 240 words.
 
 Simulator setup and patches: `tools/SIMULATOR.md`.
+
+## Tests
+
+`uv run pytest` (fast), `--corpus` (real PDFs), `--sim` (real firmware). See [tests/README.md](tests/README.md).

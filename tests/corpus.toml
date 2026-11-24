@@ -1,0 +1,53 @@
+# Regression corpus: real PDFs from the Zotero library, by attachment key.
+# PDFs are NOT committed (copyright); tests look for them in ZOTERO_STORAGE
+# (default ~/Zotero/storage/<key>/*.pdf) or XTEIRO_TEST_CORPUS/<key>.pdf and
+# skip any that are missing. Add a paper whenever it exposes a new bug, with a
+# note on what it exercises and must/must_not strings that pin the fix.
+#
+# Every paper also gets the generic checks in tests/test_corpus.py:
+# EPUB builds, chapter offsets match the firmware's count, and word-aligned
+# spans sampled from every paragraph map back to the same PDF text.
+
+[papers.SQXMIT8Q]
+title = "Lauscher et al. 2020, A General Framework for Implicit and Explicit Debiasing"
+exercises = "AAAI two-column; TeX accents as separate glyphs; sub/superscripts; real hyphenated compounds at line breaks; footnotes split across columns; wide tables"
+must = ["Mrkšić", "Glavaš", "Vulić", "Søgaard", "cross-lingual", "under-specified"]
+must_not = ["crosslingual", "ˇ", "´", "�"]
+
+[papers.RTSZZJMV]
+title = "Sorokoletova et al., Metaphor Is Not All Attention Needs"
+exercises = "arXiv two-column; used for the live Web API highlight test"
+must = ["on specific poetic devices, on a failure"]
+must_not = ["�"]
+
+[papers.R9S5GMY9]
+title = "StereoTales"
+exercises = "math fonts emitting control characters (U+001A) into alt text"
+must_not = ["\u001a"]
+
+[papers.FNHRQ3IH]
+title = "Indications of Belief-Guided Agency and Meta-Cognitive Monitoring"
+exercises = "math fonts emitting control characters"
+must_not = ["\u001a"]
+
+[papers.N6B7CRCF]
+title = "Prompts to Proxies"
+exercises = "math fonts emitting control characters"
+must_not = ["\u001a"]
+
+[papers.ZSUAN7FP]
+title = "Large Language Models Develop Belief State Geometry In-Context"
+exercises = "very image-heavy (400+ regions), large EPUB"
+
+[papers.QQMGR8FA]
+title = "The Grounding Gap"
+
+[papers.SBJVEHUA]
+title = "Value Entanglement"
+
+[papers.B5GIPBI4]
+title = "The Labeling Problem in Hallucination Detection Benchmarks"
+
+[papers.4DDC4H8C]
+title = "Combating Data Laundering in LLM Training"
+exercises = "many short sections (36 chapters)"

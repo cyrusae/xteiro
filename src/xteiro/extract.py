@@ -479,6 +479,9 @@ def extract(pdf_path: str) -> Doc:
         else:
             nf += 1
             blk.id = f"f{nf}"
+    for b in out:  # alt text: drop control codes math fonts emit (not text, not legal XML)
+        if isinstance(b, Figure):
+            b.alt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", b.alt)
     return Doc(out, body_size)
 
 
@@ -573,6 +576,11 @@ def word_rects(para: Para) -> list[dict]:
     """Per-word provenance: plain-text offsets plus PDF rects (one per line part)."""
     words = []
     i, n = 0, len(para.chars)
+    # offsets are in codepoints of para.text; a Char can be several codepoints
+    # (a letter + combining accent with no precomposed form, e.g. "b̂")
+    pos = [0]
+    for ch in para.chars:
+        pos.append(pos[-1] + len(ch.c))
     while i < n:
         if para.chars[i].c.isspace():
             i += 1
@@ -594,6 +602,6 @@ def word_rects(para: Para) -> list[dict]:
                 r[1], r[2], r[3], r[4] = min(r[1], ch.bbox[0]), min(r[2], ch.bbox[1]), max(r[3], ch.bbox[2]), max(r[4], ch.bbox[3])
             else:
                 rects.append([ch.page, *ch.bbox])
-        words.append({"s": i, "e": j, "r": [[r[0]] + [round(v, 1) for v in r[1:]] for r in rects]})
+        words.append({"s": pos[i], "e": pos[j], "r": [[r[0]] + [round(v, 1) for v in r[1:]] for r in rects]})
         i = j
     return words

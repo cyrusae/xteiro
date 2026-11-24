@@ -108,7 +108,8 @@ def find_provenance(store: Store) -> dict | None:
 
 
 def map_clip(prov: dict, clip: Clip) -> list[dict]:
-    """Return one highlight per PDF page: {page, rects, text}."""
+    """One highlight per PDF page: {page, rects, text}. `text` is our own
+    (clean: accents composed, words rejoined) text of the words on that page."""
     ch = next(c for c in prov["chapters"] if c["spine_index"] == clip.spine)
     by_page: dict[int, dict] = {}
     for b in ch["blocks"]:
@@ -118,9 +119,18 @@ def map_clip(prov: dict, clip: Clip) -> list[dict]:
         for w in b["words"]:
             if w["e"] <= lo or w["s"] >= hi:
                 continue
-            for pg, *r in w["r"]:
-                by_page.setdefault(pg, {"page": pg, "rects": []})["rects"].append(r)
-    return [by_page[k] for k in sorted(by_page)]
+            word = b.get("text", "")[w["s"]:w["e"]]
+            for n, (pg, *r) in enumerate(w["r"]):
+                h = by_page.setdefault(pg, {"page": pg, "rects": [], "words": []})
+                h["rects"].append(r)
+                if n == 0:  # a word hyphenated across pages is named once, on its first page
+                    h["words"].append(word)
+    out = []
+    for k in sorted(by_page):
+        h = by_page[k]
+        h["text"] = " ".join(h.pop("words"))
+        out.append(h)
+    return out
 
 
 def _norm(t: str) -> str:
@@ -207,7 +217,9 @@ def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> list[
             continue
         made = []
         for h in map_clip(prov, clip):
-            text = pdf_text(pdf, h["page"], h["rects"])
+            # Web API: our text (clean, includes math the text layer garbles);
+            # local zotero-cli places by searching the page, so it needs the text layer's version
+            text = h["text"] if cfg.web else pdf_text(pdf, h["page"], h["rects"])
             log(f"      PDF p{h['page'] + 1}: {len(h['rects'])} word boxes  {text[:70]!r}")
             if not apply:
                 continue
