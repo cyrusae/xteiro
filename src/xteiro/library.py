@@ -38,6 +38,64 @@ def save_state(state: dict) -> None:
     tmp.replace(p)
 
 
+def selected_items(z: Zotero, cfg: config.Config, log=print) -> list[dict]:
+    """Union of items carrying XTEIRO_TAG and items in XTEIRO_COLLECTION (recursive)."""
+    by_key: dict[str, dict] = {}
+    src = []
+    if cfg.tag:
+        tagged = z.tagged_items(cfg.tag)
+        by_key.update((i["key"], i) for i in tagged)
+        src.append(f"{len(tagged)} tagged {cfg.tag!r}")
+    if cfg.collection:
+        col = z.find_collection(cfg.collection)
+        inside = z.collection_items(col["key"])
+        by_key.update((i["key"], i) for i in inside)
+        src.append(f"{len(inside)} in collection {col['name']!r}")
+    if not src:
+        raise SystemExit("nothing selects items: set XTEIRO_TAG and/or XTEIRO_COLLECTION")
+    log(f"{len(by_key)} item(s): {', '.join(src)} ({'Web API' if cfg.web else 'local Zotero'})")
+    return list(by_key.values())
+
+
+def mark_finished(item_key: str, apply: bool, log=print) -> None:
+    """Device said the book is finished: tidy Zotero per XTEIRO_ON_FINISH."""
+    cfg = config.get()
+    state = load_state()
+    ent = state.get(item_key, {})
+    if ent.get("finished"):
+        return
+    if cfg.on_finish == "none":
+        return
+    z = Zotero(cfg)
+    add = [cfg.finished_tag] if cfg.finished_tag else []
+    remove, leave = [], []
+    if cfg.on_finish == "remove":
+        if cfg.tag:
+            remove.append(cfg.tag)
+        if cfg.collection:
+            col = z.find_collection(cfg.collection)
+            # leave the configured collection and any of its subcollections the item is in
+            cols = z.collections()
+            under = {col["key"]}
+            changed = True
+            while changed:
+                new = {c["key"] for c in cols if c["parent"] in under} - under
+                changed = bool(new)
+                under |= new
+            item_cols = set(z.get(f"items/{item_key}")["data"].get("collections", []))
+            leave = sorted(item_cols & under)
+    what = ", ".join([f"+tag {t}" for t in add] + [f"-tag {t}" for t in remove] + [f"-collection {c}" for c in leave])
+    title = ent.get("title", item_key)[:60]
+    if not apply:
+        log(f"finished {item_key} {title!r}: would {what or 'do nothing'} (dry run)")
+        return
+    z.retag(item_key, add=add, remove=remove, remove_from=leave)
+    ent["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    state[item_key] = ent
+    save_state(state)
+    log(f"finished {item_key} {title!r}: {what or 'no change'}")
+
+
 def pull(prune: bool = True, force: bool = False, log=print) -> dict:
     cfg = config.get()
     z = Zotero(cfg)
@@ -47,8 +105,8 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
     seen: set[str] = set()
     summary = {"built": [], "unchanged": [], "skipped": [], "failed": [], "removed": []}
 
-    items = z.tagged_items(cfg.tag)
-    log(f"{len(items)} item(s) tagged {cfg.tag!r} ({'Web API' if cfg.web else 'local Zotero'})")
+    items = selected_items(z, cfg, log)
+    colnames = {c["key"]: c["name"] for c in z.collections()}
     for it in items:
         key = it["key"]
         title = it["data"].get("title", key)
@@ -63,7 +121,11 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             md5 = att.get("md5") or ""
             fresh = (prev.get("attachment") == att["key"] and prev.get("md5") == md5
                      and prev.get("builder_version") == BUILDER_VERSION and (lib / prev.get("epub", "")).is_file())
+            cols = sorted(colnames[c] for c in it["data"].get("collections", []) if c in colnames)
             if fresh and not force:
+                if prev.get("collections") != cols:  # membership changes don't need a rebuild
+                    prev["collections"] = cols
+                    save_state(state)
                 summary["unchanged"].append(key)
                 continue
             log(f"  build {key} {title[:60]!r}")
@@ -72,9 +134,11 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             if prev.get("epub") and prev["epub"] != epub.name:
                 (lib / prev["epub"]).unlink(missing_ok=True)
             state[key] = {
+                "collections": cols,
                 "attachment": att["key"], "md5": md5, "builder_version": BUILDER_VERSION, "epub": epub.name,
                 "title": item.title, "creators": item.creators, "date": item.date, "abstract": item.abstract,
                 "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "added": prev.get("added") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
             save_state(state)
             summary["built"].append(key)

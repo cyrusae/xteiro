@@ -77,6 +77,38 @@ class Zotero:
         """Top-level items carrying `tag` (attachments/notes excluded)."""
         return [i for i in self.get("items/top", tag=tag) if i["data"]["itemType"] not in ("attachment", "note")]
 
+    def collections(self) -> list[dict]:
+        """[{key, name, parent}] for every collection in the library."""
+        return [{"key": c["key"], "name": c["data"]["name"], "parent": c["data"].get("parentCollection") or None}
+                for c in self.get("collections")]
+
+    def find_collection(self, name_or_key: str) -> dict:
+        cols = self.collections()
+        hit = [c for c in cols if name_or_key in (c["key"], c["name"])]
+        if not hit:
+            raise SystemExit(f"no Zotero collection named or keyed {name_or_key!r}")
+        if len(hit) > 1:
+            raise SystemExit(f"collection name {name_or_key!r} is ambiguous; use its key: "
+                             + ", ".join(c["key"] for c in hit))
+        return hit[0]
+
+    def collection_items(self, key: str, recursive: bool = True) -> list[dict]:
+        """Top-level items in a collection (and its subcollections)."""
+        keys = [key]
+        if recursive:
+            cols = self.collections()
+            i = 0
+            while i < len(keys):
+                keys += [c["key"] for c in cols if c["parent"] == keys[i]]
+                i += 1
+        seen, out = set(), []
+        for k in keys:
+            for it in self.get(f"collections/{k}/items/top"):
+                if it["key"] not in seen and it["data"]["itemType"] not in ("attachment", "note"):
+                    seen.add(it["key"])
+                    out.append(it)
+        return out
+
     def pdf_attachment(self, parent_key: str) -> dict | None:
         kids = [c["data"] for c in self.get(f"items/{parent_key}/children")]
         pdfs = [c for c in kids if c.get("itemType") == "attachment" and c.get("contentType") == "application/pdf"]
@@ -148,6 +180,31 @@ class Zotero:
                 for a in data if a.get("type") == "highlight" and str(a.get("page", "")).isdigit()]
 
     # ------------------------------------------------------------------ writes
+    def retag(self, item_key: str, add: list[str] = (), remove: list[str] = (),
+              remove_from: list[str] = ()) -> None:
+        """Add/remove tags and leave collections (by key) on a top-level item."""
+        if self.cfg.web:
+            d = self.get(f"items/{item_key}")["data"]
+            tags = [t for t in d.get("tags", []) if t["tag"] not in remove]
+            tags += [{"tag": t} for t in add if t not in {x["tag"] for x in tags}]
+            cols = [c for c in d.get("collections", []) if c not in remove_from]
+            r = self.http.patch(f"{self.base}/items/{item_key}", json={"tags": tags, "collections": cols},
+                                headers={"If-Unmodified-Since-Version": str(d["version"])})
+            if r.status_code not in (200, 204):
+                raise RuntimeError(f"Zotero update of {item_key} failed: HTTP {r.status_code} {r.text[:200]}")
+            return
+        cmds = []
+        if add or remove:
+            cmds.append(["zotero-cli", "batch", "--item-keys", item_key]
+                        + (["--add-tags", json.dumps(list(add))] if add else [])
+                        + (["--remove-tags", json.dumps(list(remove))] if remove else []))
+        for c in remove_from:
+            cmds.append(["zotero-cli", "collections", "manage", "--item-keys", item_key, "--remove-from", c])
+        for cmd in cmds:
+            p = subprocess.run(cmd, capture_output=True, text=True)
+            if p.returncode != 0:
+                raise RuntimeError((p.stdout or p.stderr).strip()[:300])
+
     def create_highlight(self, attachment_key: str, page_index: int, rects: list[list[float]], text: str,
                          sort_index: str, color: str = "#ffd400") -> str:
         """Create a highlight; returns its key. `rects` are in PDF user space

@@ -17,15 +17,16 @@ Zotero ⇄ Xteink X4 Pro round trip: read and highlight papers on the e-ink devi
 ```sh
 uv sync
 cp .env.example .env          # leave Zotero settings empty to use Zotero desktop
-# tag a few papers "to-xteink" in Zotero, then:
+# tag a few papers "to-xteink" (and/or set XTEIRO_COLLECTION) in Zotero, then:
 uv run xteiro pull            # builds EPUBs into out/library/
 uv run xteiro serve --apply   # OPDS + highlight sync on :8722
 ```
 
 On the X4 (CrossNext):
-- **Settings → Connectivity → OPDS Servers**: add `http://<host>:8722/opds` (+ the sync user/password if set), then browse it to download books.
+- **Settings → Connectivity → OPDS Servers**: add `http://<host>:8722/opds` (+ the sync user/password if set), then browse it to download books. The catalog has **New** (last 14 days, unfinished), **By collection**, **All** (A–Z), all paged 20 at a time, plus **search** over title, authors, collections and abstract.
 - **Settings → Connectivity → CrossPoint Sync**: server `http://<host>:8722`, type **Other**, match method **Binary**, **Sync Clippings** on.
 - Read, highlight (long-press → drag → *Save quote*), then **… → Sync Progress**. The highlights show up in Zotero tagged `xteink`.
+- Done with a paper? **… → Finish book**, go back into the book, **Sync Progress**. The server sees 100% and (by default) removes the send tag / collection membership and adds `xteink-read`; the next pull drops it from the catalog. Configure with `XTEIRO_ON_FINISH` (`remove`, `keep`, `none`).
 - For math, copy a font family from `out/fonts/` to `/fonts/` on the SD card and select it (see `tools/SIMULATOR.md` § Math font).
 
 Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**.
@@ -34,7 +35,7 @@ Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**.
 
 | | |
 |---|---|
-| `xteiro pull [--force] [--no-prune]` | Build/refresh EPUBs for everything tagged `XTEIRO_TAG`; rebuilds when the PDF or the builder changes, drops books whose tag was removed. |
+| `xteiro pull [--force] [--no-prune]` | Build/refresh EPUBs for everything tagged `XTEIRO_TAG` or in `XTEIRO_COLLECTION`; rebuilds when the PDF or the builder changes, drops books no longer selected. |
 | `xteiro serve [--apply] [--pull-every MIN]` | OPDS catalog + KOSync progress + CrossPoint clipping sync. Without `--apply`, highlights are mapped and logged but not written. |
 | `xteiro import-sd <sd_root> [--apply]` | Import highlights from a mounted SD card instead of Wi-Fi. |
 | `xteiro build <attachment_key>` | Build one EPUB (debugging). |
@@ -57,7 +58,8 @@ Verified in the CrossNext simulator: build → open → highlight → Wi-Fi sync
 - Wide tables are rotated images; real table structure is waiting on Mistral OCR (`ocr.py`, currently blocked on the account's 0 req/min limit).
 - Scanned PDFs (no text layer) aren't supported yet; that's also the Mistral path.
 - Deleting a highlight on the device doesn't delete the Zotero annotation (logged only, on purpose).
-- The OPDS feed is checked with curl against the spec; browsing it from the device UI is untested.
+- The OPDS feeds are checked with curl and against CrossNext's parser source; browsing them from the device UI is untested (the simulator build didn't expose the OPDS browser entry).
+- Finish detection and the Zotero writes it triggers have been run in dry-run mode only.
 
 ## Firmware notes (CrossNext `manuelx900/CrossNext`, branch `xteink`)
 

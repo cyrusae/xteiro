@@ -27,7 +27,7 @@ docker compose logs -f
 ```
 
 - Data is kept in `./data` (EPUB library, provenance, import ledgers, sync database). Back up this directory; it is what lets highlights from old builds still map back.
-- The default command is `serve --apply --pull-every 15`: re-pull the tag every 15 minutes and write highlights to Zotero.
+- The default command is `serve --apply --pull-every 15`: re-pull the tag/collection every 15 minutes, write highlights to Zotero, and apply `XTEIRO_ON_FINISH` when a book is finished.
 - One-off commands: `docker compose run --rm xteiro pull`, `docker compose run --rm xteiro config`.
 - Health: `GET /healthcheck`; a JSON summary of the last pull and sync is at `GET /status`.
 

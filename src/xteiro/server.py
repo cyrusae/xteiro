@@ -130,8 +130,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {**STATUS, "library": len(library.load_state()), "apply": self.apply})
         if url.path == "/users/auth":
             return self.kosync_user() and self.reply(200, {"authorized": "OK"})
-        if url.path in ("/opds", "/opds/"):
-            return self.basic_ok() and self.opds_feed()
+        if url.path.startswith("/opds") and not url.path.startswith("/opds/books/"):
+            return self.basic_ok() and self.opds(url.path.rstrip("/") or "/opds", q)
         if m := re.fullmatch(r"/opds/books/([A-Z0-9]{8})\.epub", url.path):
             return self.basic_ok() and self.opds_book(m[1])
         if m := re.fullmatch(r"/syncs/progress/([^/]+)", url.path):
@@ -178,7 +178,18 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("insert or replace into progress values (?,?,?,?)",
                             (u, b.get("document"), json.dumps(b), ts))
                 con.commit()
-            return self.reply(200, {"document": b.get("document"), "timestamp": ts})
+            self.reply(200, {"document": b.get("document"), "timestamp": ts})
+            # "Finish book" on the device sets progress to 100%; the next sync tells us
+            try:
+                pct = float(b.get("percentage") or 0)
+            except (TypeError, ValueError):
+                pct = 0.0
+            if pct >= 0.999 and (prov := provenance_for_doc(b.get("document", ""))):
+                try:
+                    library.mark_finished(prov["zotero_item"], self.apply, log=log)
+                except Exception as e:
+                    log(f"finish handling failed for {prov['zotero_item']}: {e}")
+            return
         if m := re.fullmatch(r"/api/v1/clippings/([^/]+)", url.path):
             if not (u := self.kosync_user()):
                 return
@@ -217,34 +228,140 @@ class Handler(BaseHTTPRequestHandler):
                 import_clips(prov, new, self.apply, log=log)
 
     # ------------------------------------------------------------------ OPDS
+    # /opds                     navigation: New, By collection, All (+ search)
+    # /opds/new                 added/rebuilt in the last NEW_DAYS days, unfinished
+    # /opds/all                 everything, A-Z
+    # /opds/collections         one entry per Zotero collection
+    # /opds/collection/<name>   books in that collection
+    # /opds/search?q=           title/author/collection/abstract match
+    # Every book list is paged (PAGE_SIZE per page, rel=next/previous).
+    PAGE_SIZE = 20
+    NEW_DAYS = 14
+    NAV = "application/atom+xml;profile=opds-catalog;kind=navigation"
+    ACQ = "application/atom+xml;profile=opds-catalog;kind=acquisition"
+
     def base_url(self) -> str:
         cfg = config.get()
         return cfg.public_url or f"http://{self.headers.get('Host', 'localhost')}"
 
-    def opds_feed(self):
-        state = library.load_state()
+    def opds(self, path: str, q: dict):
+        books = library.load_state()
+        page = max(1, int(q.get("page", 1) or 1))
+        if path == "/opds":
+            return self.nav_feed("urn:xteiro:root", f"Zotero", [
+                ("New", "/opds/new", f"Added in the last {self.NEW_DAYS} days"),
+                ("By collection", "/opds/collections", "Grouped by Zotero collection"),
+                ("All", "/opds/all", f"{len(books)} papers, A-Z"),
+            ], self_path="/opds")
+        if path == "/opds/search.xml":
+            base = self.base_url()
+            return self.reply(200, (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">'
+                "<ShortName>xteiro</ShortName><Description>Search Zotero papers</Description>"
+                f'<Url type="{self.ACQ}" template="{base}/opds/search?q={{searchTerms}}"/>'
+                "</OpenSearchDescription>"), ctype="application/opensearchdescription+xml")
+        if path == "/opds/new":
+            cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - self.NEW_DAYS * 86400))
+            fresh = {k: e for k, e in books.items()
+                     if not e.get("finished") and (e.get("added") or e.get("built", "")) >= cutoff}
+            if not fresh:  # nothing recent: show the latest few instead of an empty list
+                fresh = dict(sorted(books.items(), key=lambda kv: kv[1].get("added") or kv[1].get("built", ""),
+                                    reverse=True)[: self.PAGE_SIZE])
+            order = sorted(fresh, key=lambda k: fresh[k].get("added") or fresh[k].get("built", ""), reverse=True)
+            return self.book_feed("urn:xteiro:new", "New", order, books, page, "/opds/new")
+        if path == "/opds/all":
+            order = sorted(books, key=lambda k: books[k].get("title", "").lower())
+            return self.book_feed("urn:xteiro:all", "All", order, books, page, "/opds/all")
+        if path == "/opds/collections":
+            counts: dict[str, int] = {}
+            for e in books.values():
+                for c in e.get("collections") or ["(no collection)"]:
+                    counts[c] = counts.get(c, 0) + 1
+            entries = [(f"{c} ({n})", f"/opds/collection/{quote(c, safe='')}", "")
+                       for c, n in sorted(counts.items(), key=lambda kv: kv[0].lower())]
+            return self.nav_feed("urn:xteiro:collections", "By collection", entries, self_path="/opds/collections")
+        if path.startswith("/opds/collection/"):
+            from urllib.parse import unquote
+
+            name = unquote(path[len("/opds/collection/"):])
+            keys = [k for k, e in books.items() if name in (e.get("collections") or ["(no collection)"])]
+            keys.sort(key=lambda k: books[k].get("title", "").lower())
+            return self.book_feed(f"urn:xteiro:collection:{quote(name)}", name, keys, books, page,
+                                  f"/opds/collection/{quote(name, safe='')}")
+        if path == "/opds/search":
+            terms = [t for t in q.get("q", "").lower().split() if t]
+
+            def hay(e):
+                return " ".join([e.get("title", ""), " ".join(e.get("creators", [])),
+                                 " ".join(e.get("collections", [])), e.get("date", ""),
+                                 e.get("abstract", "")]).lower()
+
+            hits = [k for k, e in books.items() if terms and all(t in hay(e) for t in terms)]
+            # title/author matches first
+            hits.sort(key=lambda k: (not all(t in (books[k].get("title", "") + " ".join(books[k].get("creators", []))).lower()
+                                             for t in terms), books[k].get("title", "").lower()))
+            return self.book_feed("urn:xteiro:search", f"Search: {q.get('q', '')}", hits, books, page,
+                                  "/opds/search?q=" + quote(q.get("q", "")))
+        return self.reply(404, {"message": "not found"})
+
+    def _feed(self, fid: str, title: str, kind: str, self_path: str, entries: list[str], extra_links: str = "") -> None:
         base = self.base_url()
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        entries = []
-        for key, e in sorted(state.items(), key=lambda kv: kv[1].get("built", ""), reverse=True):
-            authors = "".join(f"<author><name>{html.escape(a)}</name></author>" for a in e.get("creators", []))
-            summary = f"<summary>{html.escape(e['abstract'][:1000])}</summary>" if e.get("abstract") else ""
-            entries.append(
-                f"<entry><title>{html.escape(e.get('title', key))}</title><id>urn:zotero:{key}</id>"
-                f"<updated>{e.get('built', now)}</updated>{authors}{summary}"
-                f"<dc:date>{html.escape(e.get('date', ''))}</dc:date>"
-                f'<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" '
-                f'href="{base}/opds/books/{key}.epub"/></entry>')
         feed = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/" '
-            'xmlns:opds="http://opds-spec.org/2010/catalog">'
-            f"<id>urn:xteiro:library</id><title>Zotero ({html.escape(config.get().tag)})</title>"
-            f"<updated>{now}</updated><author><name>xteiro</name></author>"
-            f'<link rel="self" href="{base}/opds" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>'
-            f'<link rel="start" href="{base}/opds" type="application/atom+xml;profile=opds-catalog;kind=acquisition"/>'
-            + "".join(entries) + "</feed>")
-        self.reply(200, feed, ctype="application/atom+xml;profile=opds-catalog;kind=acquisition;charset=utf-8")
+            'xmlns:opds="http://opds-spec.org/2010/catalog" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">'
+            f"<id>{html.escape(fid)}</id><title>{html.escape(title)}</title><updated>{now}</updated>"
+            "<author><name>xteiro</name></author>"
+            f'<link rel="self" href="{base}{html.escape(self_path)}" type="{kind}"/>'
+            f'<link rel="start" href="{base}/opds" type="{self.NAV}"/>'
+            f'<link rel="search" href="{base}/opds/search.xml" type="application/opensearchdescription+xml"/>'
+            + extra_links + "".join(entries) + "</feed>")
+        self.reply(200, feed, ctype=f"{kind};charset=utf-8")
+
+    def nav_feed(self, fid: str, title: str, items: list[tuple[str, str, str]], self_path: str):
+        base = self.base_url()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        entries = [
+            f"<entry><title>{html.escape(t)}</title><id>{html.escape(fid + ':' + href)}</id><updated>{now}</updated>"
+            + (f"<content type=\"text\">{html.escape(desc)}</content>" if desc else "")
+            + f'<link rel="subsection" href="{base}{html.escape(href)}" type="{self.ACQ}"/></entry>'
+            for t, href, desc in items]
+        self._feed(fid, title, self.NAV, self_path, entries)
+
+    def book_feed(self, fid: str, title: str, keys: list[str], books: dict, page: int, path: str):
+        base = self.base_url()
+        pages = max(1, -(-len(keys) // self.PAGE_SIZE))
+        page = min(page, pages)
+        chunk = keys[(page - 1) * self.PAGE_SIZE: page * self.PAGE_SIZE]
+        sep = "&" if "?" in path else "?"
+        links = f'<opensearch:totalResults>{len(keys)}</opensearch:totalResults>'
+        links += f'<opensearch:itemsPerPage>{self.PAGE_SIZE}</opensearch:itemsPerPage>'
+        if page > 1:
+            links += f'<link rel="previous" href="{base}{html.escape(path + sep)}page={page - 1}" type="{self.ACQ}"/>'
+            links += f'<link rel="first" href="{base}{html.escape(path)}" type="{self.ACQ}"/>'
+        if page < pages:
+            links += f'<link rel="next" href="{base}{html.escape(path + sep)}page={page + 1}" type="{self.ACQ}"/>'
+            links += f'<link rel="last" href="{base}{html.escape(path + sep)}page={pages}" type="{self.ACQ}"/>'
+        entries = []
+        for key in chunk:
+            e = books[key]
+            authors = "".join(f"<author><name>{html.escape(a)}</name></author>" for a in e.get("creators", []))
+            bits = [", ".join(e.get("collections", [])), e.get("date", "")[:4]]
+            if e.get("finished"):
+                bits.insert(0, "finished")
+            summary = " · ".join(b for b in bits if b)
+            if e.get("abstract"):
+                summary += ("\n\n" if summary else "") + e["abstract"][:800]
+            entries.append(
+                f"<entry><title>{html.escape(e.get('title', key))}</title><id>urn:zotero:{key}</id>"
+                f"<updated>{e.get('built', '')}</updated>{authors}"
+                + (f"<summary>{html.escape(summary)}</summary>" if summary else "")
+                + f"<dc:issued>{html.escape(e.get('date', ''))}</dc:issued>"
+                f'<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" '
+                f'href="{base}/opds/books/{key}.epub"/></entry>')
+        self._feed(fid, title + (f" ({page}/{pages})" if pages > 1 else ""), self.ACQ, path, entries, links)
 
     def opds_book(self, key: str):
         e = library.load_state().get(key)

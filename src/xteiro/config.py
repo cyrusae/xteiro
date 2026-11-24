@@ -11,7 +11,13 @@ Everything that differs between "on my laptop" and "on the homelab" lives here.
   ZOTERO_LOCAL_URL       local API base (default http://localhost:23119)
   ZOTERO_STORAGE         local Zotero storage dir (default ~/Zotero/storage);
                          used when present, else PDFs are downloaded via the API
-  XTEIRO_TAG             Zotero tag that marks items to send (default "to-xteink")
+  XTEIRO_TAG             Zotero tag that marks items to send (default "to-xteink"; "" to disable)
+  XTEIRO_COLLECTION      Zotero collection (name or key) whose items, incl. subcollections,
+                         are also sent (optional)
+  XTEIRO_ON_FINISH       what "Finish book" + Sync on the device does in Zotero:
+                         "remove" (default: drop the send tag and leave the collection),
+                         "keep" (only add the finished tag), or "none"
+  XTEIRO_FINISHED_TAG    tag added when a book is finished (default "xteink-read"; "" for none)
   XTEIRO_ANNOTATION_TAG  tag put on highlights created from the device (default "xteink")
   XTEIRO_SYNC_USER / XTEIRO_SYNC_PASSWORD   credentials the device uses (sync + OPDS)
   XTEIRO_PUBLIC_URL      how the device reaches the server, for OPDS links (optional)
@@ -44,6 +50,9 @@ class Config:
     zotero_local_url: str
     zotero_storage: Path
     tag: str
+    collection: str | None
+    on_finish: str
+    finished_tag: str
     annotation_tag: str
     sync_user: str | None
     sync_password: str | None
@@ -77,13 +86,18 @@ def get() -> Config:
     e = os.environ.get
     if e("ZOTERO_API_KEY") and not e("ZOTERO_USER_ID"):
         raise SystemExit("ZOTERO_API_KEY is set but ZOTERO_USER_ID is not (see zotero.org/settings/keys)")
+    if (e("XTEIRO_ON_FINISH") or "remove").lower() not in ("remove", "keep", "none"):
+        raise SystemExit("XTEIRO_ON_FINISH must be remove, keep or none")
     return Config(
         data_dir=Path(e("XTEIRO_DATA_DIR") or REPO).expanduser().resolve(),
         zotero_api_key=e("ZOTERO_API_KEY") or None,
         zotero_user_id=e("ZOTERO_USER_ID") or None,
         zotero_local_url=(e("ZOTERO_LOCAL_URL") or "http://localhost:23119").rstrip("/"),
         zotero_storage=Path(e("ZOTERO_STORAGE") or Path.home() / "Zotero" / "storage").expanduser(),
-        tag=e("XTEIRO_TAG") or "to-xteink",
+        tag=e("XTEIRO_TAG", "to-xteink"),
+        collection=e("XTEIRO_COLLECTION") or None,
+        on_finish=(e("XTEIRO_ON_FINISH") or "remove").lower(),
+        finished_tag=e("XTEIRO_FINISHED_TAG", "xteink-read"),
         annotation_tag=e("XTEIRO_ANNOTATION_TAG") or "xteink",
         sync_user=e("XTEIRO_SYNC_USER") or None,
         sync_password=e("XTEIRO_SYNC_PASSWORD") or None,
