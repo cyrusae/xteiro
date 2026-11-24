@@ -6,3 +6,4 @@ out/
 *.epub
 .DS_Store
 .env
+data/

@@ -18,16 +18,7 @@ from pathlib import Path
 import httpx
 
 API_URL = "https://api.mistral.ai/v1/ocr"
-CACHE = Path(__file__).resolve().parents[2] / "cache"
-
-
-def load_dotenv() -> None:
-    env = CACHE.parent / ".env"
-    if env.exists():
-        for line in env.read_text().splitlines():
-            k, sep, v = line.strip().partition("=")
-            if sep and not k.startswith("#"):
-                os.environ.setdefault(k.strip().removeprefix("export "), v.strip().strip("\"'"))
+from .config import get as _cfg, load_dotenv
 
 
 def api_key() -> str:
@@ -67,7 +58,7 @@ def main() -> None:
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
-    out = CACHE / a.attachment_key / "ocr.json"
+    out = _cfg().cache / a.attachment_key / "ocr.json"
     if out.exists() and not a.force:
         print(f"cached: {out}")
         return

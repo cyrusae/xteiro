@@ -22,11 +22,10 @@ from pathlib import Path
 
 import pymupdf
 
-from . import zotero
+from .zotero import Item, Zotero
 from .extract import Doc, Figure, Para, extract, word_rects
 
-ROOT = Path(__file__).resolve().parents[2]
-CACHE = ROOT / "cache"
+from . import config
 
 # Glyph ranges in CrossNext's built-in reader fonts (lib/EpdFont/scripts/fontconvert.py).
 BUILTIN_RANGES = [
@@ -205,8 +204,12 @@ def xhtml(title: str, body: str, lang: str) -> str:
     )
 
 
-def build(attachment_key: str, outdir: Path) -> Path:
-    item = zotero.load(attachment_key)
+# Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
+BUILDER_VERSION = 3
+
+
+def build(attachment_key: str, outdir: Path, item: Item | None = None) -> Path:
+    item = item or Zotero().load(attachment_key)
     doc = extract(str(item.pdf))
     pdf = pymupdf.open(item.pdf)
     lang = (item.language or "en").split("-")[0].lower()[:2] or "en"
@@ -357,6 +360,8 @@ def build(attachment_key: str, outdir: Path) -> Path:
     prov = {
         "koreader_hash": koreader_partial_md5(epub),
         "filename_hash": hashlib.md5(epub.name.encode()).hexdigest(),
+        "builder_version": BUILDER_VERSION,
+        "attachment_md5": item.attachment_md5,
         "zotero_item": item.key,
         "zotero_attachment": item.attachment_key,
         "pdf": str(item.pdf),
@@ -366,7 +371,7 @@ def build(attachment_key: str, outdir: Path) -> Path:
         "built": now,
         "chapters": prov_chapters,
     }
-    pdir = CACHE / attachment_key
+    pdir = config.get().cache / attachment_key
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "provenance.json").write_text(json.dumps(prov, ensure_ascii=False))
 
@@ -383,9 +388,9 @@ def build(attachment_key: str, outdir: Path) -> Path:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("attachment_key")
-    ap.add_argument("--out", type=Path, default=ROOT / "out")
+    ap.add_argument("--out", type=Path, default=None)
     a = ap.parse_args()
-    build(a.attachment_key, a.out)
+    build(a.attachment_key, a.out or config.get().out)
 
 
 if __name__ == "__main__":

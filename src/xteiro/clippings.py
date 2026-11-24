@@ -6,8 +6,8 @@ Two sources:
   * My Clippings.txt (Kindle format; text only, used as a fallback/cross-check)
 
 Usage:
-  uv run python -m xteiro.clippings <sd_root>            # dry run: show mapping
-  uv run python -m xteiro.clippings <sd_root> --apply    # create Zotero highlights
+  xteiro import-sd <sd_root>            # dry run: show mapping
+  xteiro import-sd <sd_root> --apply    # create Zotero highlights
 """
 
 from __future__ import annotations
@@ -17,14 +17,14 @@ import hashlib
 import json
 import re
 import struct
-import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
 
-CACHE = Path(__file__).resolve().parents[2] / "cache"
+from . import config
+from .zotero import Zotero
 TITLE_MAX = 48  # CLIPPING_CHAPTER_TITLE_MAX in src/ClippingStore.h
 
 
@@ -91,9 +91,17 @@ def load_stores(sd: Path) -> list[Store]:
     return [_read_store(p.read_bytes()) for p in sorted((sd / ".crosspoint" / "clippings").glob("epub_*.bin"))]
 
 
+def provenances() -> list[dict]:
+    return [json.loads(p.read_text()) for p in sorted(config.get().cache.glob("*/provenance.json"))]
+
+
+def provenance_for_doc(document: str) -> dict | None:
+    """Match a CrossNext document id (binary or filename hash) to a built book."""
+    return next((p for p in provenances() if document in (p.get("koreader_hash"), p.get("filename_hash"))), None)
+
+
 def find_provenance(store: Store) -> dict | None:
-    for p in CACHE.glob("*/provenance.json"):
-        prov = json.loads(p.read_text())
+    for prov in provenances():
         if Path(prov["epub"]).stem == Path(store.path).stem or prov["clipping_header"].startswith(store.title):
             return prov
     return None
@@ -148,26 +156,46 @@ def pdf_text(pdf: pymupdf.Document, page: int, rects: list[list[float]]) -> str:
     return " ".join(dedup)
 
 
-def _existing_highlights(item_key: str) -> dict[tuple[int, str], str]:
-    """(page, normalized text) -> annotation key for highlights already on the item,
-    so a highlight re-synced from a rebuilt EPUB doesn't get created twice."""
-    r = subprocess.run(["zotero-cli", "--json", "annotations", "list", "--item-key", item_key],
-                       capture_output=True, text=True)
-    try:
-        data = json.loads(r.stdout)["data"]
-    except Exception:
-        return {}
-    return {(int(a["page"]), _norm(a["text"] or "")): a["annotation_key"]
-            for a in data if a.get("type") == "highlight" and str(a.get("page", "")).isdigit()}
+def _line_rects(rects: list[list[float]]) -> list[list[float]]:
+    """Merge word boxes that sit on the same text line into one box per line."""
+    out: list[list[float]] = []
+    for r in sorted(rects, key=lambda r: (round(r[1]), r[0])):
+        if out and min(out[-1][3], r[3]) - max(out[-1][1], r[1]) > 0.5 * (r[3] - r[1]) and r[0] - out[-1][2] < 8:
+            o = out[-1]
+            o[0], o[1], o[2], o[3] = min(o[0], r[0]), min(o[1], r[1]), max(o[2], r[2]), max(o[3], r[3])
+        else:
+            out.append(list(r))
+    return out
 
 
-def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> None:
-    """Map clips to PDF positions and (with apply) create Zotero highlights once each."""
+def zotero_position(pdf: pymupdf.Document, page: int, rects: list[list[float]]) -> tuple[list[list[float]], str]:
+    """Convert MuPDF (top-left origin) rects to Zotero's PDF user-space rects and a sort index."""
+    pg = pdf[page]
+    inv = ~pg.transformation_matrix
+    zr = []
+    for r in _line_rects(rects):
+        R = pymupdf.Rect(r) * inv
+        zr.append([R.x0, R.y0, R.x1, R.y1])
+    first = min(rects, key=lambda r: (r[1], r[0]))
+    words = pg.get_text("words")
+    offset = next((i for i, w in enumerate(words) if pymupdf.Rect(w[:4]).intersects(pymupdf.Rect(first))), 0)
+    chars = sum(len(w[4]) + 1 for w in words[:offset])
+    top = int(first[1])
+    return zr, f"{page:05d}|{chars:06d}|{top:05d}"
+
+
+def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> list[str]:
+    """Map clips to PDF positions and (with apply) create Zotero highlights once each.
+    Returns the annotation keys created or linked."""
+    cfg = config.get()
+    z = Zotero(cfg)
     pdf = pymupdf.open(prov["pdf"])
-    ledger_path = CACHE / prov["zotero_attachment"] / "imported.json"
+    att = prov["zotero_attachment"]
+    ledger_path = cfg.cache / att / "imported.json"
     ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {}
-    log(f"{prov['clipping_header'][:70]}  →  Zotero {prov['zotero_item']} / {prov['zotero_attachment']}")
-    existing = _existing_highlights(prov["zotero_item"]) if apply else {}
+    log(f"{prov['clipping_header'][:70]}  →  Zotero {prov['zotero_item']} / {att}")
+    existing = {(h["page"], _norm(h["text"])): h["key"] for h in z.highlights(att)} if apply else {}
+    keys: list[str] = []
     for clip in clips:
         key = clip_key(clip)
         log(f"  [{clip.spine}:{clip.start}-{clip.end}] {clip.text[:70]!r}")
@@ -179,28 +207,29 @@ def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print) -> None:
             continue
         made = []
         for h in map_clip(prov, clip):
-            h["text"] = pdf_text(pdf, h["page"], h["rects"])
-            log(f"      PDF p{h['page'] + 1}: {len(h['rects'])} rects  {h['text'][:70]!r}")
-            same = existing.get((h["page"] + 1, _norm(h["text"])))
-            if apply and same:
+            text = pdf_text(pdf, h["page"], h["rects"])
+            log(f"      PDF p{h['page'] + 1}: {len(h['rects'])} word boxes  {text[:70]!r}")
+            if not apply:
+                continue
+            same = existing.get((h["page"] + 1, _norm(text)))
+            if same:
                 log(f"      → already in Zotero as {same}; linking instead of duplicating")
                 made.append(same)
                 continue
-            if apply:
-                cmd = ["zotero-cli", "--json", "annotations", "create", "--attachment-key",
-                       prov["zotero_attachment"], "--page", str(h["page"] + 1), "--text", h["text"],
-                       "--tags", "xteink"]
-                r = subprocess.run(cmd, capture_output=True, text=True)
-                m = re.search(r"Annotation Key:\W*([A-Z0-9]{8})", r.stdout)
-                ak = m.group(1) if r.returncode == 0 and m else None
-                if not ak:
-                    log(f"      FAILED: {(r.stdout or r.stderr).strip()[:300]}")
-                    continue
-                log(f"      → created {ak}")
-                made.append(ak)
+            rects, sort_index = zotero_position(pdf, h["page"], h["rects"])
+            try:
+                ak = z.create_highlight(att, h["page"], rects, text, sort_index)
+            except Exception as e:  # keep going; the clip stays un-ledgered and is retried next sync
+                log(f"      FAILED: {e}")
+                continue
+            log(f"      → created {ak}")
+            made.append(ak)
         if made:
             ledger[key] = {"annotations": made, "text": clip.text, "chapter": clip.chapter, "clip_id": clip.id}
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
             ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=1))
+            keys += made
+    return keys
 
 
 def main() -> None:

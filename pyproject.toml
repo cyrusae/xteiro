@@ -1,7 +1,7 @@
 [project]
 name = "xteiro"
 version = "0.1.0"
-description = "Add your description here"
+description = "Zotero <-> Xteink X4 round trip: EPUBs out, highlights back"
 readme = "README.md"
 authors = [
     { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
@@ -11,6 +11,9 @@ dependencies = [
     "httpx>=0.28.1",
     "pymupdf>=2.1",
 ]
+
+[project.scripts]
+xteiro = "xteiro.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.12.24,<0.13.0"]

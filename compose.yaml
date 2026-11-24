@@ -1,0 +1,18 @@
+# docker compose up -d   (fill in .env first; see docs/DEPLOY.md)
+services:
+  xteiro:
+    build: .
+    image: xteiro:latest
+    restart: unless-stopped
+    ports:
+      - "8722:8722"
+    env_file: .env
+    environment:
+      XTEIRO_DATA_DIR: /data
+    volumes:
+      - ./data:/data
+      # Optional: if this host has a synced copy of Zotero storage (e.g. a WebDAV
+      # folder or a shared mount), mount it read-only to skip PDF downloads:
+      # - /path/to/zotero/storage:/zotero-storage:ro
+    # environment:
+    #   ZOTERO_STORAGE: /zotero-storage

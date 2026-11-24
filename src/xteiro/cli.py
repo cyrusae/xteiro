@@ -1,0 +1,75 @@
+"""xteiro command line.
+
+  xteiro pull                  build/refresh EPUBs for items tagged XTEIRO_TAG
+  xteiro serve [--apply]       OPDS + highlight sync server (optionally --pull-every N)
+  xteiro build <attachment>    build one attachment's EPUB (debugging)
+  xteiro import-sd <sd_root>   import highlights from an SD card instead of Wi-Fi
+  xteiro config                show the effective configuration
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from . import config
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="xteiro", description="Zotero <-> Xteink X4 round trip")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("pull", help="build EPUBs for tagged Zotero items")
+    p.add_argument("--force", action="store_true", help="rebuild everything")
+    p.add_argument("--no-prune", action="store_true", help="keep books whose tag was removed")
+
+    p = sub.add_parser("serve", help="run the OPDS + sync server")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8722)
+    p.add_argument("--apply", action="store_true", help="create Zotero highlights (default: dry run)")
+    p.add_argument("--pull-every", type=float, metavar="MIN", help="re-pull the tag every MIN minutes")
+
+    p = sub.add_parser("build", help="build one attachment's EPUB")
+    p.add_argument("attachment_key")
+    p.add_argument("--out", type=Path)
+
+    p = sub.add_parser("import-sd", help="import highlights from a mounted SD card")
+    p.add_argument("sd", type=Path)
+    p.add_argument("--apply", action="store_true")
+
+    sub.add_parser("config", help="print effective configuration")
+
+    a = ap.parse_args()
+    if a.cmd == "pull":
+        from .library import pull
+
+        s = pull(prune=not a.no_prune, force=a.force)
+        raise SystemExit(1 if s["failed"] else 0)
+    if a.cmd == "serve":
+        from .server import serve
+
+        serve(a.host, a.port, a.apply, a.pull_every)
+    if a.cmd == "build":
+        from .build import build
+
+        build(a.attachment_key, a.out or config.get().out)
+    if a.cmd == "import-sd":
+        from .clippings import find_provenance, import_clips, load_stores
+
+        for store in load_stores(a.sd):
+            prov = find_provenance(store)
+            if prov:
+                import_clips(prov, store.clips, a.apply)
+            else:
+                print(f"skip (not built by xteiro): {store.title}")
+    if a.cmd == "config":
+        c = config.get()
+        for k, v in vars(c).items():
+            if k in ("zotero_api_key", "sync_password") and v:
+                v = "<set>"
+            print(f"{k:18} {v}")
+        print(f"{'zotero backend':18} {'web (api.zotero.org)' if c.web else 'local desktop API'}")
+
+
+if __name__ == "__main__":
+    main()

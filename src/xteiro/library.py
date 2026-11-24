@@ -1,0 +1,95 @@
+"""Keep a folder of device-ready EPUBs in step with a Zotero tag.
+
+`pull()` finds every item tagged XTEIRO_TAG (default "to-xteink"), and (re)builds
+its EPUB into <data>/out/library/ when it's new, its PDF changed (Zotero's md5),
+or the builder changed (BUILDER_VERSION). Items that lose the tag drop out of the
+library; their provenance stays in cache/ so late highlights still import.
+
+State: <data>/cache/library.json  {item_key: {attachment, md5, builder_version, epub, title, ...}}
+Nothing is written to Zotero by pulling.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import traceback
+from pathlib import Path
+
+from . import config
+from .build import BUILDER_VERSION, build
+from .zotero import Zotero
+
+
+def state_path() -> Path:
+    return config.get().cache / "library.json"
+
+
+def load_state() -> dict:
+    p = state_path()
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def save_state(state: dict) -> None:
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    tmp.replace(p)
+
+
+def pull(prune: bool = True, force: bool = False, log=print) -> dict:
+    cfg = config.get()
+    z = Zotero(cfg)
+    lib = cfg.library_dir
+    lib.mkdir(parents=True, exist_ok=True)
+    state = load_state()
+    seen: set[str] = set()
+    summary = {"built": [], "unchanged": [], "skipped": [], "failed": [], "removed": []}
+
+    items = z.tagged_items(cfg.tag)
+    log(f"{len(items)} item(s) tagged {cfg.tag!r} ({'Web API' if cfg.web else 'local Zotero'})")
+    for it in items:
+        key = it["key"]
+        title = it["data"].get("title", key)
+        seen.add(key)
+        try:
+            att = z.pdf_attachment(key)
+            if att is None:
+                log(f"  skip {key} {title[:50]!r}: no PDF attachment")
+                summary["skipped"].append(key)
+                continue
+            prev = state.get(key, {})
+            md5 = att.get("md5") or ""
+            fresh = (prev.get("attachment") == att["key"] and prev.get("md5") == md5
+                     and prev.get("builder_version") == BUILDER_VERSION and (lib / prev.get("epub", "")).is_file())
+            if fresh and not force:
+                summary["unchanged"].append(key)
+                continue
+            log(f"  build {key} {title[:60]!r}")
+            item = z.load(att["key"])
+            epub = build(att["key"], lib, item=item)
+            if prev.get("epub") and prev["epub"] != epub.name:
+                (lib / prev["epub"]).unlink(missing_ok=True)
+            state[key] = {
+                "attachment": att["key"], "md5": md5, "builder_version": BUILDER_VERSION, "epub": epub.name,
+                "title": item.title, "creators": item.creators, "date": item.date, "abstract": item.abstract,
+                "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            save_state(state)
+            summary["built"].append(key)
+        except Exception as e:  # one bad PDF shouldn't stop the rest
+            log(f"  FAILED {key} {title[:50]!r}: {e}")
+            log("".join(traceback.format_exc(limit=3)))
+            summary["failed"].append(key)
+
+    if prune:
+        for key in [k for k in state if k not in seen]:
+            ent = state.pop(key)
+            (lib / ent.get("epub", "")).unlink(missing_ok=True)
+            log(f"  removed {key} {ent.get('title', '')[:50]!r} (tag gone)")
+            summary["removed"].append(key)
+        save_state(state)
+
+    log("pull: " + ", ".join(f"{k} {len(v)}" for k, v in summary.items()))
+    return summary

@@ -1,0 +1,9 @@
+.venv
+.git
+cache
+out
+data
+docs
+tools
+.env
+*.epub

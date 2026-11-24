@@ -1,14 +1,22 @@
-"""Read item metadata from the Zotero 7 local API (Zotero must be running)."""
+"""Zotero access: the desktop's local API on a laptop, the Web API on a server.
+
+Both speak the same JSON (the local API mirrors api.zotero.org), so reads share
+code. Writes differ: the local API is read-only, so locally highlights are
+created with `zotero-cli` (which places them by searching the page's text);
+the Web API takes the exact rectangles we computed.
+"""
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
-BASE = "http://localhost:23119/api/users/0"
-STORAGE = Path.home() / "Zotero" / "storage"
+from . import config
 
 
 @dataclass
@@ -24,44 +32,163 @@ class Item:
     publication: str = ""
     language: str = "en"
     abstract: str = ""
+    attachment_md5: str = ""  # Zotero's hash of the stored file (changes when the PDF does)
 
     @property
     def short_author(self) -> str:
-        """Author string for the device's 'Title (Author)' clipping header."""
+        """Author string used in the EPUB filename."""
         if not self.creators:
             return "Unknown"
         last = self.creators[0].split()[-1]
         return last if len(self.creators) == 1 else f"{last} et al."
 
 
-def _get(path: str) -> dict | list:
-    r = httpx.get(f"{BASE}/{path}", timeout=10)
-    r.raise_for_status()
-    return r.json()
+class Zotero:
+    def __init__(self, cfg: config.Config | None = None):
+        self.cfg = cfg or config.get()
+        if self.cfg.web:
+            self.base = f"https://api.zotero.org/users/{self.cfg.zotero_user_id}"
+            headers = {"Zotero-API-Key": self.cfg.zotero_api_key, "Zotero-API-Version": "3"}
+        else:
+            self.base = f"{self.cfg.zotero_local_url}/api/users/0"
+            headers = {"Zotero-API-Version": "3"}
+        self.http = httpx.Client(headers=headers, timeout=30, follow_redirects=True)
+
+    # ------------------------------------------------------------------ reads
+    def get(self, path: str, **params) -> list | dict:
+        """GET with transparent paging for list endpoints."""
+        out: list = []
+        start, limit = 0, 100
+        while True:
+            r = self.http.get(f"{self.base}/{path}", params={**params, "start": start, "limit": limit})
+            if r.status_code == 404:
+                raise KeyError(path)
+            r.raise_for_status()
+            data = r.json()
+            if not isinstance(data, list):
+                return data
+            out += data
+            total = int(r.headers.get("Total-Results", len(out)))
+            if len(data) < limit or len(out) >= total:
+                return out
+            start += limit
+
+    def tagged_items(self, tag: str) -> list[dict]:
+        """Top-level items carrying `tag` (attachments/notes excluded)."""
+        return [i for i in self.get("items/top", tag=tag) if i["data"]["itemType"] not in ("attachment", "note")]
+
+    def pdf_attachment(self, parent_key: str) -> dict | None:
+        kids = [c["data"] for c in self.get(f"items/{parent_key}/children")]
+        pdfs = [c for c in kids if c.get("itemType") == "attachment" and c.get("contentType") == "application/pdf"]
+        pdfs.sort(key=lambda c: c.get("linkMode") != "imported_file")  # stored files first
+        return pdfs[0] if pdfs else None
+
+    def fetch_pdf(self, att: dict) -> Path:
+        """Path to the attachment's PDF: the local storage copy if this machine has
+        one, else download it (Web API file endpoint) into the data dir."""
+        local = self.cfg.zotero_storage / att["key"] / att.get("filename", "")
+        if att.get("filename") and local.exists():
+            return local
+        dest = self.cfg.pdfs / f"{att['key']}.pdf"
+        if dest.exists() and att.get("md5") and _md5(dest) == att["md5"]:
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        r = self.http.get(f"{self.base}/items/{att['key']}/file")
+        if r.status_code != 200 or not r.content.startswith(b"%PDF"):
+            raise RuntimeError(f"can't fetch PDF for {att['key']} (HTTP {r.status_code}); "
+                               "is the file synced to Zotero storage, or is ZOTERO_STORAGE mounted?")
+        dest.write_bytes(r.content)
+        return dest
+
+    def load(self, attachment_key: str) -> Item:
+        att = self.get(f"items/{attachment_key}")["data"]
+        parent_key = att.get("parentItem")
+        if not parent_key:
+            raise SystemExit(f"{attachment_key} has no parent item")
+        d = self.get(f"items/{parent_key}")["data"]
+        creators = [
+            " ".join(x for x in (c.get("firstName", ""), c.get("lastName", "")) if x) or c.get("name", "")
+            for c in d.get("creators", [])
+            if c.get("creatorType") in ("author", "editor")
+        ]
+        return Item(
+            key=parent_key,
+            attachment_key=attachment_key,
+            pdf=self.fetch_pdf(att),
+            title=d.get("title", "") or att.get("filename", attachment_key),
+            creators=creators,
+            date=d.get("date", ""),
+            doi=d.get("DOI", ""),
+            citekey=d.get("citationKey", "") or _extra_citekey(d.get("extra", "")),
+            publication=d.get("publicationTitle", "") or d.get("proceedingsTitle", "") or d.get("bookTitle", ""),
+            language=d.get("language", "") or "en",
+            abstract=d.get("abstractNote", ""),
+            attachment_md5=att.get("md5", "") or "",
+        )
+
+    def highlights(self, attachment_key: str) -> list[dict]:
+        """[{key, page (1-based), text}] for highlights on the attachment."""
+        if self.cfg.web:
+            out = []
+            for a in self.get(f"items/{attachment_key}/children"):
+                d = a["data"]
+                if d.get("itemType") == "annotation" and d.get("annotationType") == "highlight":
+                    pos = json.loads(d.get("annotationPosition") or "{}")
+                    out.append({"key": d["key"], "page": pos.get("pageIndex", -1) + 1,
+                                "text": d.get("annotationText", "")})
+            return out
+        # the local API doesn't list annotations as children; zotero-cli reads them via the DB
+        p = subprocess.run(["zotero-cli", "--json", "annotations", "list", "--item-key", attachment_key],
+                           capture_output=True, text=True)
+        try:
+            data = json.loads(p.stdout)["data"]
+        except Exception:
+            return []
+        return [{"key": a["annotation_key"], "page": int(a["page"]), "text": a.get("text") or ""}
+                for a in data if a.get("type") == "highlight" and str(a.get("page", "")).isdigit()]
+
+    # ------------------------------------------------------------------ writes
+    def create_highlight(self, attachment_key: str, page_index: int, rects: list[list[float]], text: str,
+                         sort_index: str, color: str = "#ffd400") -> str:
+        """Create a highlight; returns its key. `rects` are in PDF user space
+        (origin bottom-left), as Zotero stores them."""
+        tag = self.cfg.annotation_tag
+        if self.cfg.web:
+            body = [{
+                "itemType": "annotation", "parentItem": attachment_key, "annotationType": "highlight",
+                "annotationText": text, "annotationComment": "", "annotationColor": color,
+                "annotationPageLabel": str(page_index + 1), "annotationSortIndex": sort_index,
+                "annotationPosition": json.dumps({"pageIndex": page_index,
+                                                  "rects": [[round(v, 3) for v in r] for r in rects]}),
+                "tags": [{"tag": tag}],
+            }]
+            r = self.http.post(f"{self.base}/items", json=body)
+            r.raise_for_status()
+            res = r.json()
+            if res.get("failed"):
+                raise RuntimeError(f"Zotero rejected highlight: {res['failed']}")
+            return res["successful"]["0"]["key"]
+        # local: the desktop API is read-only; zotero-cli places by text on the page
+        cmd = ["zotero-cli", "--json", "annotations", "create", "--attachment-key", attachment_key,
+               "--page", str(page_index + 1), "--text", text, "--tags", tag, "--color", color]
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        m = re.search(r"Annotation Key:\W*([A-Z0-9]{8})", p.stdout)
+        if p.returncode != 0 or not m:
+            raise RuntimeError((p.stdout or p.stderr).strip()[:300])
+        return m.group(1)
+
+
+def _md5(path: Path) -> str:
+    import hashlib
+
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
+def _extra_citekey(extra: str) -> str:
+    m = re.search(r"^Citation Key:\s*(\S+)", extra or "", re.M)
+    return m.group(1) if m else ""
 
 
 def load(attachment_key: str) -> Item:
-    att = _get(f"items/{attachment_key}")["data"]
-    parent_key = att.get("parentItem")
-    if not parent_key:
-        raise SystemExit(f"{attachment_key} has no parent item")
-    d = _get(f"items/{parent_key}")["data"]
-    pdf = STORAGE / attachment_key / att["filename"]
-    creators = [
-        " ".join(x for x in (c.get("firstName", ""), c.get("lastName", "")) if x) or c.get("name", "")
-        for c in d.get("creators", [])
-        if c.get("creatorType") in ("author", "editor")
-    ]
-    return Item(
-        key=parent_key,
-        attachment_key=attachment_key,
-        pdf=pdf,
-        title=d.get("title", "") or att["filename"],
-        creators=creators,
-        date=d.get("date", ""),
-        doi=d.get("DOI", ""),
-        citekey=d.get("citationKey", ""),
-        publication=d.get("publicationTitle", "") or d.get("proceedingsTitle", ""),
-        language=d.get("language", "") or "en",
-        abstract=d.get("abstractNote", ""),
-    )
+    """Backwards-compatible helper."""
+    return Zotero().load(attachment_key)
