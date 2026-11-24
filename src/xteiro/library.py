@@ -53,6 +53,12 @@ def selected_items(z: Zotero, cfg: config.Config, log=print) -> list[dict]:
         src.append(f"{len(inside)} in collection {col['name']!r}")
     if not src:
         raise SystemExit("nothing selects items: set XTEIRO_TAG and/or XTEIRO_COLLECTION")
+    if cfg.skip_finished and cfg.finished_tag:
+        done = [k for k, i in by_key.items() if cfg.finished_tag in {t["tag"] for t in i["data"].get("tags", [])}]
+        for k in done:
+            del by_key[k]
+        if done:
+            src.append(f"{len(done)} skipped as {cfg.finished_tag!r}")
     log(f"{len(by_key)} item(s): {', '.join(src)} ({'Web API' if cfg.web else 'local Zotero'})")
     return list(by_key.values())
 
@@ -122,9 +128,10 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             fresh = (prev.get("attachment") == att["key"] and prev.get("md5") == md5
                      and prev.get("builder_version") == BUILDER_VERSION and (lib / prev.get("epub", "")).is_file())
             cols = sorted(colnames[c] for c in it["data"].get("collections", []) if c in colnames)
+            read_before = bool(cfg.finished_tag) and cfg.finished_tag in {t["tag"] for t in it["data"].get("tags", [])}
             if fresh and not force:
-                if prev.get("collections") != cols:  # membership changes don't need a rebuild
-                    prev["collections"] = cols
+                if prev.get("collections") != cols or prev.get("read_before") != read_before:
+                    prev["collections"], prev["read_before"] = cols, read_before  # no rebuild needed
                     save_state(state)
                 summary["unchanged"].append(key)
                 continue
@@ -134,7 +141,7 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             if prev.get("epub") and prev["epub"] != epub.name:
                 (lib / prev["epub"]).unlink(missing_ok=True)
             state[key] = {
-                "collections": cols,
+                "collections": cols, "read_before": read_before,
                 "attachment": att["key"], "md5": md5, "builder_version": BUILDER_VERSION, "epub": epub.name,
                 "title": item.title, "creators": item.creators, "date": item.date, "abstract": item.abstract,
                 "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

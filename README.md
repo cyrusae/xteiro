@@ -27,6 +27,10 @@ On the X4 (CrossNext):
 - **Settings → Connectivity → CrossPoint Sync**: server `http://<host>:8722`, type **Other**, match method **Binary**, **Sync Clippings** on.
 - Read, highlight (long-press → drag → *Save quote*), then **… → Sync Progress**. The highlights show up in Zotero tagged `xteink`.
 - Done with a paper? **… → Finish book**, go back into the book, **Sync Progress**. The server sees 100% and (by default) removes the send tag / collection membership and adds `xteink-read`; the next pull drops it from the catalog. Configure with `XTEIRO_ON_FINISH` (`remove`, `keep`, `none`).
+
+### Tag, collection and "read" disagreeing
+
+Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. Finishing it again re-applies `XTEIRO_ON_FINISH`. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).
 - For math, copy a font family from `out/fonts/` to `/fonts/` on the SD card and select it (see `tools/SIMULATOR.md` § Math font).
 
 Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**.

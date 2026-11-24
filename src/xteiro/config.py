@@ -19,6 +19,10 @@ Everything that differs between "on my laptop" and "on the homelab" lives here.
                          "keep" (only add the finished tag), or "none"
   XTEIRO_FINISHED_TAG    tag added when a book is finished (default "xteink-read"; "" for none)
   XTEIRO_ANNOTATION_TAG  tag put on highlights created from the device (default "xteink")
+  XTEIRO_HIGHLIGHT_COLOR color of those highlights: a Zotero color name (yellow, red, green,
+                         blue, purple, magenta, orange, gray) or #rrggbb (default yellow)
+  XTEIRO_SKIP_FINISHED   "1" to leave out items carrying XTEIRO_FINISHED_TAG even if they are
+                         tagged/in the collection (default: selection wins, see README)
   XTEIRO_SYNC_USER / XTEIRO_SYNC_PASSWORD   credentials the device uses (sync + OPDS)
   XTEIRO_PUBLIC_URL      how the device reaches the server, for OPDS links (optional)
 """
@@ -26,6 +30,7 @@ Everything that differs between "on my laptop" and "on the homelab" lives here.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -54,6 +59,8 @@ class Config:
     on_finish: str
     finished_tag: str
     annotation_tag: str
+    highlight_color: str
+    skip_finished: bool
     sync_user: str | None
     sync_password: str | None
     public_url: str | None
@@ -80,6 +87,21 @@ class Config:
         return bool(self.zotero_api_key)
 
 
+# Zotero's built-in highlight palette (what the reader's color picker uses).
+ZOTERO_COLORS = {"yellow": "#ffd400", "red": "#ff6666", "green": "#5fb236", "blue": "#2ea8e5",
+                 "purple": "#a28ae5", "magenta": "#e56eee", "orange": "#f19837", "gray": "#aaaaaa",
+                 "grey": "#aaaaaa"}
+
+
+def parse_color(v: str) -> str:
+    v = v.strip().lower()
+    if v in ZOTERO_COLORS:
+        return ZOTERO_COLORS[v]
+    if re.fullmatch(r"#?[0-9a-f]{6}", v):
+        return "#" + v.lstrip("#")
+    raise SystemExit(f"XTEIRO_HIGHLIGHT_COLOR {v!r}: use a Zotero color name ({', '.join(ZOTERO_COLORS)}) or #rrggbb")
+
+
 @lru_cache
 def get() -> Config:
     load_dotenv()
@@ -99,6 +121,8 @@ def get() -> Config:
         on_finish=(e("XTEIRO_ON_FINISH") or "remove").lower(),
         finished_tag=e("XTEIRO_FINISHED_TAG", "xteink-read"),
         annotation_tag=e("XTEIRO_ANNOTATION_TAG") or "xteink",
+        highlight_color=parse_color(e("XTEIRO_HIGHLIGHT_COLOR") or "yellow"),
+        skip_finished=(e("XTEIRO_SKIP_FINISHED") or "").lower() in ("1", "true", "yes", "on"),
         sync_user=e("XTEIRO_SYNC_USER") or None,
         sync_password=e("XTEIRO_SYNC_PASSWORD") or None,
         public_url=(e("XTEIRO_PUBLIC_URL") or "").rstrip("/") or None,

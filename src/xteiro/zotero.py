@@ -206,10 +206,11 @@ class Zotero:
                 raise RuntimeError((p.stdout or p.stderr).strip()[:300])
 
     def create_highlight(self, attachment_key: str, page_index: int, rects: list[list[float]], text: str,
-                         sort_index: str, color: str = "#ffd400") -> str:
+                         sort_index: str, color: str | None = None) -> str:
         """Create a highlight; returns its key. `rects` are in PDF user space
         (origin bottom-left), as Zotero stores them."""
         tag = self.cfg.annotation_tag
+        color = color or self.cfg.highlight_color
         if self.cfg.web:
             body = [{
                 "itemType": "annotation", "parentItem": attachment_key, "annotationType": "highlight",

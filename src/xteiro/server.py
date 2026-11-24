@@ -351,6 +351,8 @@ class Handler(BaseHTTPRequestHandler):
             bits = [", ".join(e.get("collections", [])), e.get("date", "")[:4]]
             if e.get("finished"):
                 bits.insert(0, "finished")
+            elif e.get("read_before"):
+                bits.insert(0, "read before")
             summary = " · ".join(b for b in bits if b)
             if e.get("abstract"):
                 summary += ("\n\n" if summary else "") + e["abstract"][:800]
