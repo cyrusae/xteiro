@@ -1,15 +1,26 @@
 # Running CrossNext's desktop simulator headlessly
 
-Built from https://github.com/manuelx900/CrossNext (branch `xteink`, commit cff0f52) with
-`uvx --from platformio pio run -e simulator_x4_pro` on macOS (needs `brew install sdl2`).
-Three local patches were needed:
+**Build it with one command** (≈6 min; needs git, uv and `brew install sdl2`):
 
-1. `src/apps_local/{words,carnivoro}/*Activity.cpp`: the `static_assert(sizeof(...) <= 16 * 1024)`
-   workspace checks fail on 64-bit hosts; relaxed to `4 * 16 * 1024`.
+```sh
+tools/sim/build_sim.sh ~/xteiro-sim        # clones CrossNext, pins commit cff0f52, patches, builds
+export XTEIRO_SIM_WORK=~/xteiro-sim        # used by `pytest --sim` and tools/simrun.sh
+```
+
+Pick a durable directory (not /tmp). `tools/sim/patch_sim.py` applies the local patches
+idempotently (safe to re-run; it fails loudly if upstream code moved):
+
+1. `src/apps_local/{words,carnivoro}/*Activity.cpp`: the `static_assert(sizeof(...) <= N * 1024)`
+   workspace checks fail on 64-bit hosts; relaxed 4×.
 2. Simulator HAL (`.pio/libdeps/simulator_x4_pro/simulator/src/HalMemory.{h,cpp}`) lacks
-   `HalMemory::reallocatePsram`; added it as `heap_caps_realloc(buffer, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)`.
-3. `HalGPIO.cpp`: scripted `SWIPE` only sent down/up, so selection handles could not be dragged.
-   Added a `TouchMove` synthetic action and interpolated moves every 40 ms during a swipe.
+   `HalMemory::reallocatePsram`; added as `heap_caps_realloc(…, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)`.
+3. `HalGPIO.h`: stubs for `wasCapacitivePagePressed`, `isCapacitivePagePressed`, `getFactoryMac`.
+4. `HalGPIO.cpp`: scripted `SWIPE` only sent down/up, so selection handles could not be dragged.
+   Adds a `TouchMove` synthetic action with interpolated moves every 40 ms.
+
+Verified 2026-11-24: fresh clone → build → `pytest --sim` passes. Moving to a newer
+CrossNext commit means updating `COMMIT` in `build_sim.sh` and re-running the sim tests
+(touch coordinates in `tests/test_sim.py` are the layout-dependent part).
 
 Environment: `CROSSPOINT_SIM_SD=<dir>` (SD card root), `CROSSPOINT_SIM_HIDDEN=1`,
 `CROSSPOINT_SIM_INPUT_SCRIPT='ms:KEY;ms:TAP:x,y[,hold];ms:SWIPE:x1,y1,x2,y2,dur;ms:QUIT'`,
