@@ -19,9 +19,11 @@ from __future__ import annotations
 import re
 
 COVER_RE = re.compile(
-    r"To cite this article|To link to this article|Full Terms & Conditions|Terms and Conditions of (use|access)"
-    r"|Download(ed)? by|Published online:|View (supplementary|related|Crossmark)|Submit your article"
-    r"|JSTOR is a not-for-profit|Your use of the JSTOR archive|Article views", re.I)
+    # labels as printed on the sheet (with their colons), so prose that merely
+    # mentions "article views" doesn't count
+    r"To cite this article:|To link to this article:|Full Terms & Conditions|Terms and Conditions of (use|access)"
+    r"|Download(ed)? by:|Published online:|View (supplementary material|related articles|Crossmark data)"
+    r"|Submit your article to this journal|JSTOR is a not-for-profit|Your use of the JSTOR archive|Article views:")
 
 META_RE = re.compile(
     r"\bdoi\b|https?://|www\.|©|\(c\)\s*\d{4}|\bISSN\b|\bE-?ISSN\b"

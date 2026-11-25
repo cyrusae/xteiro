@@ -289,3 +289,185 @@ def test_cover_is_deterministic_and_sized():
     assert im.size == (W, H) and im.mode == "L"
     fams = {family_for(f"K{i:07d}") for i in range(40)}
     assert len(fams) >= 6  # neighbours should look different
+
+
+# ---------------------------------------------------------------- selection & finishing
+class SelZotero:
+    """Fake library: items with tags/collections, and a nested collection tree."""
+    patched: list = []
+
+    def __init__(self, cfg=None):
+        self.items = {
+            "TAGGED01": {"tags": ["to-xteink"], "collections": []},
+            "INCOL001": {"tags": [], "collections": ["SUBCOL01"]},
+            "BOTH0001": {"tags": ["to-xteink"], "collections": ["TOPCOL01"]},
+            "READ0001": {"tags": ["to-xteink", "xteink-read"], "collections": []},
+            "OTHER001": {"tags": [], "collections": ["ELSEWHRE"]},
+        }
+
+    def collections(self):
+        return [{"key": "TOPCOL01", "name": "To Xteink", "parent": None},
+                {"key": "SUBCOL01", "name": "Sub", "parent": "TOPCOL01"},
+                {"key": "ELSEWHRE", "name": "Else", "parent": None}]
+
+    def find_collection(self, name):
+        return next(c for c in self.collections() if name in (c["key"], c["name"]))
+
+    def _it(self, k):
+        d = self.items[k]
+        return {"key": k, "data": {"tags": [{"tag": t} for t in d["tags"]], "collections": d["collections"]}}
+
+    def tagged_items(self, tag):
+        return [self._it(k) for k, d in self.items.items() if tag in d["tags"]]
+
+    def collection_items(self, key):
+        under = {key, "SUBCOL01"} if key == "TOPCOL01" else {key}
+        return [self._it(k) for k, d in self.items.items() if under & set(d["collections"])]
+
+    def get(self, path):
+        return self._it(path.split("/")[1])
+
+    def retag(self, key, add=(), remove=(), remove_from=()):
+        SelZotero.patched.append((key, sorted(add), sorted(remove), sorted(remove_from)))
+
+
+def _keys(items):
+    return sorted(i["key"] for i in items)
+
+
+def test_selection_is_union_of_tag_and_collection(data_dir, monkeypatch):
+    from xteiro import config, library
+
+    monkeypatch.setenv("XTEIRO_COLLECTION", "To Xteink")
+    config.get.cache_clear()
+    got = library.selected_items(SelZotero(), config.get(), log=lambda *_: None)
+    assert _keys(got) == ["BOTH0001", "INCOL001", "READ0001", "TAGGED01"]  # subcollections included
+    monkeypatch.setenv("XTEIRO_SKIP_FINISHED", "1")
+    config.get.cache_clear()
+    got = library.selected_items(SelZotero(), config.get(), log=lambda *_: None)
+    assert "READ0001" not in _keys(got)
+
+
+def test_selection_needs_a_source(data_dir, monkeypatch):
+    from xteiro import config, library
+
+    monkeypatch.setenv("XTEIRO_TAG", "")
+    config.get.cache_clear()
+    with pytest.raises(SystemExit):
+        library.selected_items(SelZotero(), config.get(), log=lambda *_: None)
+
+
+@pytest.mark.parametrize("mode,want", [
+    ("remove", ("BOTH0001", ["xteink-read"], ["to-xteink"], ["TOPCOL01"])),
+    ("keep", ("BOTH0001", ["xteink-read"], [], [])),
+    ("none", None),
+])
+def test_mark_finished_modes(data_dir, monkeypatch, mode, want):
+    from xteiro import config, library
+
+    monkeypatch.setenv("XTEIRO_COLLECTION", "To Xteink")
+    monkeypatch.setenv("XTEIRO_ON_FINISH", mode)
+    config.get.cache_clear()
+    monkeypatch.setattr(library, "Zotero", SelZotero)
+    SelZotero.patched = []
+    library.save_state({"BOTH0001": {"title": "T"}})
+    library.mark_finished("BOTH0001", apply=True, log=lambda *_: None)
+    library.mark_finished("BOTH0001", apply=True, log=lambda *_: None)  # once only
+    assert SelZotero.patched == ([want] if want else [])
+
+
+def test_mark_finished_leaves_subcollection_too(data_dir, monkeypatch):
+    from xteiro import config, library
+
+    monkeypatch.setenv("XTEIRO_COLLECTION", "To Xteink")
+    config.get.cache_clear()
+    monkeypatch.setattr(library, "Zotero", SelZotero)
+    SelZotero.patched = []
+    library.save_state({"INCOL001": {"title": "T"}})
+    library.mark_finished("INCOL001", apply=True, log=lambda *_: None)
+    assert SelZotero.patched == [("INCOL001", ["xteink-read"], ["to-xteink"], ["SUBCOL01"])]
+
+
+def test_mark_finished_dry_run_writes_nothing(data_dir, monkeypatch):
+    from xteiro import library
+
+    monkeypatch.setattr(library, "Zotero", SelZotero)
+    SelZotero.patched = []
+    library.save_state({"BOTH0001": {"title": "T"}})
+    library.mark_finished("BOTH0001", apply=False, log=lambda *_: None)
+    assert SelZotero.patched == [] and not library.load_state()["BOTH0001"].get("finished")
+
+
+# ---------------------------------------------------------------- pdf repair & front matter
+@pytest.mark.parametrize("name,want", [
+    ("existential", "∃"), ("angleleft", "⟨"), ("dblbracketleft", "⟦"), ("element", "∈"),
+    ("parenleftbig3", "("), ("braceleftBigg", "{"), ("summationtext", "∑"), ("alpha", "α"),
+])
+def test_glyph_names_to_unicode(name, want):
+    from xteiro.pdffix import glyph_unicode
+
+    assert glyph_unicode(name) == want
+
+
+@pytest.mark.parametrize("name", ["bracketlefttp", "braceex", "bracerightmid", "parenleftbt"])
+def test_extensible_pieces_carry_no_text(name):
+    from xteiro.pdffix import DROP, glyph_unicode
+
+    assert glyph_unicode(name) == DROP
+
+
+def test_cover_sheet_detection():
+    from xteiro.frontmatter import is_cover
+
+    assert is_cover("To cite this article: X (2015) ... To link to this article: http://dx.doi.org/...")
+    assert not is_cover("We investigate whether the article views of readers change. To cite this article properly...")
+
+
+def test_meta_lines_become_labelled_paragraphs():
+    from xteiro.build import _meta_paras
+
+    got = _meta_paras(["Edited by:", "Angela Bonifati,", "France", "Received: 02 November 2020",
+                       "Citation:", "Kurpicz-Briki M (2021) A World Full of Stereo-", "types?",
+                       "doi: 10.3389/x", "doi: 10.3389/x"])
+    assert got == ["Edited by: Angela Bonifati, France", "Received: 02 November 2020",
+                   "Citation: Kurpicz-Briki M (2021) A World Full of Stereotypes?", "doi: 10.3389/x"]
+
+
+# ---------------------------------------------------------------- headings & prose
+@pytest.mark.parametrize("txt,want", [
+    ("1. INTRODUCTION", "h2"),
+    ("2. E N C O D I N G D I R E C T E D M O T I O N", "h2"),
+    ("4.2 DETAIL REFINEMENT", "h3"),
+    ("1. We first describe the method.", None),
+    ("3 cats sat", None),
+])
+def test_smallcaps_heading(txt, want):
+    from xteiro.extract import _smallcaps_heading
+
+    assert _smallcaps_heading(None, txt) == want
+
+
+def test_letterspaced_caps_rejoin_by_gap():
+    from xteiro.extract import _unspace_letters
+
+    chars, x = [], 0.0
+    for word in ("ONE", "VERB"):
+        for k, ch in enumerate(word):
+            chars.append(_c(ch, x, x + 6))
+            x += 6
+            if k < len(word) - 1:
+                chars.append(_c(" ", x, x + 1.2))
+                x += 1.2
+        chars.append(_c(" ", x, x + 5))
+        x += 5
+    chars.pop()
+    assert "".join(c.c for c in _unspace_letters(chars)) == "ONE VERB"
+
+
+def test_prose_run():
+    from xteiro.extract import prose_run
+
+    assert prose_run("This applies to a property of events and yields a property of individuals, "
+                     "one that holds of an individual iff the event meets the description.") >= 20
+    assert prose_run("DP e D ⟨et,e⟩ the ⟨e,t⟩ ⟨vt,et⟩ NP GEN ⟨v,t⟩ dancer") < 5
+    assert prose_run("0.98 0.05 -0.01 0.97 0.04 0.02") == 0

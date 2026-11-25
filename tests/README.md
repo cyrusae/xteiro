@@ -2,7 +2,7 @@
 
 | Command | What | Time |
 |---|---|---|
-| `uv run pytest` | unit + server tests: offset counting, accent/hyphen/ligature handling, clipping-store parsing (real fixture from the simulator), clip→PDF mapping, Zotero rect→EPUB offset mapping, config validation, the full HTTP protocol (KOSync, clipping sync paging/deletion, OPDS feeds/paging/search/download, auth, finish hook) | seconds |
+| `uv run pytest` | unit + server tests (57): offset counting, accent/hyphen/ligature handling, glyph-name repair, cover-sheet and metadata handling, small-caps headings, tag/collection selection and finish modes, progress, deletes, covers, clipping-store parsing (real fixture from the simulator), clip→PDF mapping, Zotero rect→EPUB offset mapping, config validation, the full HTTP protocol (KOSync, clipping sync paging/deletion, OPDS feeds/paging/search/download, auth, finish hook) | seconds |
 | `uv run pytest --corpus` | builds every paper in `corpus.toml` from your local PDFs and checks: firmware offset accounting, every word's PDF rects cover exactly that word's glyphs, device-shaped clips verify and map back, and device clip → Zotero rects → clip returns the same offsets, per-paper must/must-not strings, and that no image region (figure, tree, display, gloss, table) holds a long run of ordinary body-size prose (the coverage check can't see inside images) | ~3 min |
 | `XTEIRO_SIM_WORK=<dir> uv run pytest --sim` (build the simulator once with `tools/sim/build_sim.sh <dir>`) | real CrossNext firmware in the simulator: highlight by touch → Wi-Fi sync → xteiro server → PDF words; Finish book → finish hook. Zotero is never written. | ~2 min |
 
