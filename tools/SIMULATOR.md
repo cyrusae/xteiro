@@ -19,13 +19,33 @@ Making a highlight (touch, X4 Pro): `TAP:x,y,900` long-presses a word; drag the 
 (≈30 px below the word) with a slow `SWIPE`; then tap **Save quote** in the toolbar above the selection.
 Results land in `<sd>/My Clippings.txt` and `<sd>/.crosspoint/clippings/epub_<hash>.bin`.
 
+## `tools/simrun.sh`
+
+`XTEIRO_SIM_WORK=<dir with crossnext/> XTEIRO_EPUB=<book.epub> tools/simrun.sh '<input script>' '<shots using SHOTS/>'`
+starts from a fresh SD card each run (hard 60 s kill). Optional: `SIM_FONT_DIR` (+ `SIM_EXTRA_SETTINGS`),
+`SIM_KOSYNC=http://127.0.0.1:<port>` (sync as user `test` / `secret`), `SIM_OPDS=<feed url>`.
+`tests/test_sim.py` drives the simulator directly and needs only `XTEIRO_SIM_WORK`.
+
 ## Math font
 
 CrossNext has no per-glyph fallback for book text, so the reader family itself must
-contain math symbols. `tools/mathfont.py` builds **Noto Serif Math**: Noto Serif plus
-~1960 glyphs Noto lacks (operators, arrows, ⟨⟩, ℓ, combining vector arrow U+20D7,
-math alphanumerics) taken from STIXGeneral and converted to TrueType outlines
-(FreeInkFont rejects CFF `.otf`: "FreeInkFont could not parse STIX").
-Copy `Noto Serif Math/` to `/fonts/` on the SD card and pick it in Settings → Reader → Font Family.
+contain the math symbols. `tools/mathfont.py` takes any base font (up to four styles),
+reports which characters it lacks, fills them from STIXGeneral (converted to TrueType:
+FreeInkFont rejects CFF `.otf`, "FreeInkFont could not parse STIX"), subsets to
+Latin/Greek/Cyrillic/punctuation/math so it streams quickly from SD, and renames per OFL:
+
+```sh
+uv run --with fonttools python tools/mathfont.py --name "Aporetic Serif Math" \
+  --regular aporetic-serif-normalregularupright.ttf --bold …boldupright.ttf \
+  --italic …regularitalic.ttf --bold-italic …bolditalic.ttf \
+  --check cache/<attachment>/provenance.json --out out/fonts
+```
+
+Built so far (in `out/fonts/`, not committed): Noto Serif, Julia, Iosevka, Ioskeley (normal
+and SemiCondensed), Aporetic (Sans Mono, Serif Mono, Serif), CMU Serif / Typewriter, all
+"… Math". Current pick: **Aporetic Serif Math** with Paragraph Alignment = Left.
+Comparison renders: `docs/img/font-compare*.png`, `docs/img/fonts-left/`.
+
+Copy the family folder to `/fonts/` on the SD card and pick it in Settings → Reading → Font Family.
 In the simulator, `SIM_FONT_DIR=<dir> simrun.sh …` installs it and preselects it via
-`/.crosspoint/settings.json` (`sdFontFamilyName`).
+`/.crosspoint/settings.json` (`sdFontFamilyName`; add `SIM_EXTRA_SETTINGS=', "paragraphAlignment": 1'`).
