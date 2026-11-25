@@ -44,13 +44,16 @@ title = "The Grounding Gap"
 
 [papers.SBJVEHUA]
 title = "Value Entanglement"
+# f6: a real two-column table of example sentences (positive vs negative), kept as a table
+prose_images = ["f6"]
 
 [papers.B5GIPBI4]
 title = "The Labeling Problem in Hallucination Detection Benchmarks"
 
 [papers.4DDC4H8C]
 title = "Combating Data Laundering in LLM Training"
-exercises = "many short sections (36 chapters)"
+exercises = "many short sections (36 chapters); title + all-bold abstract inside a drawn frame (was swallowed into one figure image)"
+must = ["Post-hoc unauthorized-training data detection"]
 
 [papers.YSDB8RGW]
 title = "Morzycki 2014, Modification (book, 327 pp)"

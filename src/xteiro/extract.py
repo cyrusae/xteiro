@@ -376,6 +376,56 @@ def _unspace_letters(chars: list) -> list:
     return out
 
 
+_STOP = set("the a an of to in and or is are was were be been that this these those it its for on with as by "
+             "from at which who not but if then than so such can could may might will would should must has have "
+             "had do does did we our they their there what when where how all any some no".split())
+
+
+def prose_run(t: str) -> int:
+    """Longest run of tokens that read as running English (words, with function
+    words every few tokens). Labels, glosses-with-tags, numbers and code break runs."""
+    best = cur = since = 0
+    for tok in re.findall(r"[A-Za-z’'-]+|[^\sA-Za-z]+", t):
+        w = tok.lower().strip("’'-")
+        if w and re.fullmatch(r"[a-z’'-]+", w):
+            cur += 1
+            since = 0 if w in _STOP else since + 1
+            if since > 6:
+                cur = since = 0
+        elif not re.fullmatch(r"[,.;:()“”‘’\"!?—–-]+", tok):
+            cur = since = 0
+        best = max(best, cur)
+    return best
+
+
+def prose_box(page, bbox, body_size: float) -> bool:
+    """A framed box of ordinary body-size prose (abstract frame, remark, notice):
+    reading matter that must stay text. Monospace (prompts, code) and boxes
+    that are mostly raster image are not."""
+    R = pymupdf.Rect(bbox)
+    if R.is_empty:
+        return False
+    img = sum((pymupdf.Rect(i["bbox"]) & R).get_area() for i in page.get_image_info())
+    if img > 0.25 * R.get_area():
+        return False
+    tot = mono = 0
+    sizes: dict[float, int] = {}
+    text = []
+    for bl in page.get_text("dict", clip=R)["blocks"]:
+        for l in bl.get("lines", []):
+            for sp in l["spans"]:
+                n = len(sp["text"])
+                tot += n
+                if sp["flags"] & 8 or re.search(r"Mono|Courier|Code", sp["font"]):
+                    mono += n
+                sizes[round(sp["size"], 1)] = sizes.get(round(sp["size"], 1), 0) + n
+                text.append(sp["text"])
+    if tot < 200 or mono > 0.3 * tot:
+        return False
+    dom = max(sizes, key=sizes.get)
+    return dom >= 0.9 * body_size and prose_run(" ".join(text)) >= 40
+
+
 def _cluster(rects: list[tuple], gap: float) -> list[list[float]]:
     """Union-find of rects closer than `gap`; returns cluster bboxes."""
     boxes = [list(r) for r in rects]
@@ -655,6 +705,8 @@ def extract(pdf_path: str) -> Doc:
                 regs.remove(q)
                 r[1] = list(_rect_union([r[1], q[1]]))
             regs.append(r)
+        # framed prose (abstract box, remark, notice) is text, not a figure
+        regs = [r for r in regs if r[0] != "figure" or not prose_box(page, r[1], body_size)]
         col_x0: dict[str, float] = {}
         col_x1: dict[str, float] = {}
         col_body_bottom: dict[str, float] = {}
@@ -721,11 +773,15 @@ def extract(pdf_path: str) -> Doc:
                     kind = sc
                 else:
                     kind = "h1" if l.size > body_size + 3 else "h2" if l.size > body_size + 0.5 else "h3"
-                if cur is not None and cur.kind == kind and last_line is not None and l.bbox[1] - last_line.bbox[3] < 6:
+                if (cur is not None and cur.kind in (kind, "body") and getattr(cur, "_bold", False)
+                        and last_line is not None and l.bbox[1] - last_line.bbox[3] < 6):
                     cur.chars = _join(cur.chars, chars)
+                    if len(cur.text) > 200:  # a bold *paragraph* (some abstracts), not a heading
+                        cur.kind = "body"
                 else:
                     flush()
                     cur = Para(kind, chars)
+                    cur._bold = True
                 last_line, last_page = l, pno
                 continue
 

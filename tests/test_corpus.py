@@ -285,3 +285,46 @@ def test_coverage(built, key):
     rate = 1 - missing / max(total, 1)
     print(f"{key}: {total - missing}/{total} PDF words present ({rate:.2%})")
     assert rate >= 0.99, f"{missing}/{total} PDF words missing, e.g. {examples}"
+
+
+@pytest.mark.corpus
+@pytest.mark.parametrize("key", list(PAPERS))
+def test_no_swallowed_prose(built, key):
+    """Image regions (figures, trees, displays, glosses, tables) skip the coverage
+    check, so a detector that grows over ordinary text would hide it. Flag any
+    region holding a long run of body-size, proportional-font running prose.
+    Known-good exceptions go in corpus.toml as prose_images = [ids]."""
+    from collections import Counter
+
+    from xteiro.extract import prose_run
+
+    epub, prov = _need(built, key)
+    pdf = pymupdf.open(prov["pdf"])
+    sizes = Counter()
+    for pg in pdf:
+        for b in pg.get_text("dict")["blocks"]:
+            for l in b.get("lines", []):
+                for sp in l["spans"]:
+                    sizes[round(sp["size"], 1)] += len(sp["text"])
+    body = sizes.most_common(1)[0][0]
+    allowed = set(PAPERS[key].get("prose_images", []))
+    bad = []
+    for ch in prov["chapters"]:
+        for b in ch["blocks"]:
+            if "bbox" not in b or b["id"] in allowed:
+                continue
+            run = prose_run(b.get("alt") or "")
+            if run < 60:
+                continue
+            tot = mono = 0
+            sz = Counter()
+            for bl in pdf[b["page"]].get_text("dict", clip=pymupdf.Rect(b["bbox"]))["blocks"]:
+                for l in bl.get("lines", []):
+                    for sp in l["spans"]:
+                        tot += len(sp["text"])
+                        sz[round(sp["size"], 1)] += len(sp["text"])
+                        if sp["flags"] & 8 or "Mono" in sp["font"] or "Courier" in sp["font"]:
+                            mono += len(sp["text"])
+            if tot and mono < 0.3 * tot and sz.most_common(1)[0][0] >= 0.9 * body:
+                bad.append((b["id"], b["kind"], b["page"] + 1, run, (b.get("alt") or "")[:80]))
+    assert not bad, "image regions swallowing prose (id, kind, page, run, text):\n" + "\n".join(map(str, bad))
