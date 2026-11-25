@@ -48,7 +48,7 @@ Every *Sync Progress* also brings the book's Zotero highlights and underlines on
 Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. Finishing it again re-applies `XTEIRO_ON_FINISH`. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).
 - For math, copy a font family from `out/fonts/` to `/fonts/` on the SD card and select it (see `tools/SIMULATOR.md` § Math font).
 
-Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**.
+Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**. When the device arrives: **[docs/FIRST-DAY.md](docs/FIRST-DAY.md)**.
 
 ## Commands
 
