@@ -61,7 +61,10 @@ Plain HTTP, intended for a trusted LAN. KOSync sends an MD5 of the password, and
 
 Copy the laptop's `cache/` (provenance, ledgers, `library.json`, `sync.sqlite3`) and `out/library/` into the server's data directory as `data/cache/` and `data/out/library/`. Paths inside `provenance.json` point at the laptop's PDFs; the server rebuilds anything it can't find on the next pull, and the ledgers carry over so nothing is imported twice. Alternatively start fresh: books need to be re-downloaded on the device, since a rebuilt EPUB has a new document id.
 
-## Not yet verified
+## Verified (2026-11-24, Docker 29.8 on macOS)
 
-- The Docker image hasn't been built here yet (Docker wasn't running on the dev machine); the install steps it runs (`uv sync --frozen --no-dev`) were tested outside Docker.
-- The Web API path (listing, PDF download, exact-rect highlight creation) is implemented but untested without a key.
+- `docker build` succeeds; image runs as uid 1000 with data in `/data`.
+- `pull` inside the container against the Zotero Web API with no local storage mounted: lists the tag, downloads the PDFs from zotero.org, builds EPUBs (4 papers in ~40 s).
+- `serve`: health check goes healthy, OPDS refuses unauthenticated requests and serves the feed and EPUB downloads with Basic auth, covers render with the bundled DejaVu font.
+- End to end against the container: a highlight made in the CrossNext simulator synced over KOSync, was matched to its book and mapped to the right PDF words; reading progress recorded. (Dry run; Web API writes were verified separately from the laptop.)
+- Idle memory ~55 MB. Building a 300-page book peaks around 650 MB, so give the container at least 1 GB.
