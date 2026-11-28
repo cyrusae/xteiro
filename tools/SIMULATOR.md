@@ -18,7 +18,7 @@ idempotently (safe to re-run; it fails loudly if upstream code moved):
 4. `HalGPIO.cpp`: scripted `SWIPE` only sent down/up, so selection handles could not be dragged.
    Adds a `TouchMove` synthetic action with interpolated moves every 40 ms.
 
-Verified 2026-11-24: fresh clone → build → `pytest --sim` passes. Moving to a newer
+Verified 2026-11-24: fresh clone → build → `pytest --sim` passes. Upstreaming candidates: [docs/UPSTREAM-SIM-PATCHES.md](../docs/UPSTREAM-SIM-PATCHES.md). Moving to a newer
 CrossNext commit means updating `COMMIT` in `build_sim.sh` and re-running the sim tests
 (touch coordinates in `tests/test_sim.py` are the layout-dependent part).
 
