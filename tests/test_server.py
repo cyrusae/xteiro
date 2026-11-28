@@ -26,7 +26,7 @@ def srv(data_dir, monkeypatch):
     prov = {"zotero_item": "ITEM0001", "zotero_attachment": "ATT00001"}
     monkeypatch.setattr(server, "provenance_for_doc", lambda d: prov if d == DOC else None)
     monkeypatch.setattr(server, "import_clips", lambda p, clips, apply, log=print: calls["import"].append(clips))
-    monkeypatch.setattr(library, "mark_finished", lambda key, apply, log=print: calls["finished"].append(key))
+    monkeypatch.setattr(library, "mark_finished", lambda key, apply, log=print, **kw: calls["finished"].append(key))
     state = {f"K{i:07d}": {"title": f"Paper {i:02d}", "creators": [f"Author {i}"], "date": "2025",
                            "collections": ["Even" if i % 2 == 0 else "Odd"], "epub": f"p{i}.epub",
                            "built": "2026-11-01T00:00:00Z", "added": f"2026-11-{1 + i % 28:02d}T00:00:00Z",
@@ -201,3 +201,68 @@ def test_zotero_annotations_mirrored_to_device(srv, monkeypatch):
     final = {i["id"]: i["deleted"] for i in j(raw)["items"]}
     assert final == {"z-AAAA1111": 1, "z-BBBB2222": 1}
     assert calls["import"] == []  # nothing from Zotero is echoed back into Zotero
+
+
+def test_dry_run_receipt_superseded_by_delete(srv, monkeypatch):
+    from xteiro import config, server
+
+    base, _ = srv
+    url = f"{base}/api/v1/clippings/{DOC}"
+    item = {"id": "saved", "spine": 1, "start_offset": 0, "end_offset": 4, "text": "text"}
+    assert req(url, "PUT", {"items": [item]})[0] == 200
+    row, = server.receipts(DOC)
+    assert row["state"] == "held" and row["attempts"] == 0
+    server.process_receipts()
+    assert server.receipts(DOC) == [row]
+    assert server.receipts(DOC, apply_held=True)[0]["state"] == "pending"
+
+    # The user removed this clip before the worker ran. The current deletion
+    # policy keeps Zotero untouched and cancels the older pending creation.
+    monkeypatch.setenv("XTEIRO_DEVICE_DELETES", "keep")
+    config.get.cache_clear()
+    assert req(url, "PUT", {"items": [{"id": "saved", "deleted": 1}]})[0] == 200
+    assert server.receipts(DOC) == []
+
+
+def test_new_progress_preserves_finish_and_retries_after_prune(srv, monkeypatch):
+    from contextlib import closing
+    from unittest.mock import Mock
+    from xteiro import config, library, server
+
+    base, _ = srv
+    remote = Mock()
+    remote.set_extra_field.side_effect = [RuntimeError("offline"), None]
+    monkeypatch.setattr(library, "Zotero", lambda cfg: remote)
+    monkeypatch.setenv("XTEIRO_PROGRESS_FIELD", "Progress")
+    config.get.cache_clear()
+    monkeypatch.setattr(server.Handler, "apply", True)
+    library.save_state({"ITEM0001": {"title": "Paper"}})
+    url = f"{base}/syncs/progress"
+    assert req(url, "PUT", {"document": DOC, "percentage": 1})[0] == 200
+    initial_finish = next(r for r in server.receipts(DOC) if r["kind"] == "finish")
+    for pct in [1, 0.2]:
+        assert req(url, "PUT", {"document": DOC, "percentage": pct})[0] == 200
+    assert initial_finish == next(r for r in server.receipts(DOC) if r["kind"] == "finish")
+    server.process_receipts()
+    rows = {r["kind"]: r for r in server.receipts(DOC)}
+    assert rows["finish"]["state"] == "applied"
+    assert rows["progress"]["state"] == "pending"
+    assert rows["progress"]["percentage"] == 0.2
+    assert library.load_state()["ITEM0001"]["progress"] == 0.2
+    library.save_state({})  # a pull pruned the finished item during the outage
+    with closing(server.db()) as con, con:
+        con.execute("update receipts set retry_at=0")
+    server.process_receipts()
+    assert all(r["state"] == "applied" for r in server.receipts(DOC))
+    assert remote.set_extra_field.call_count == 2
+    assert remote.set_extra_field.call_args.args[2].startswith("20%")
+    assert library.load_state() == {}
+
+
+def test_dry_run_finish_creates_no_replayable_reading_work(srv):
+    from xteiro import library, server
+
+    base, _ = srv
+    library.save_state({"ITEM0001": {"title": "Paper"}})
+    assert req(f"{base}/syncs/progress", "PUT", {"document": DOC, "percentage": 1})[0] == 200
+    assert server.receipts(DOC, apply_held=True) == []

@@ -4,12 +4,14 @@
   xteiro serve [--apply]       OPDS + highlight sync server (optionally --pull-every N)
   xteiro build <attachment>    build one attachment's EPUB (debugging)
   xteiro import-sd <sd_root>   import highlights from an SD card instead of Wi-Fi
+  xteiro receipts [document]   inspect clipping, progress and finish receipts
   xteiro config                show the effective configuration
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 from . import config
@@ -26,7 +28,7 @@ def main() -> None:
     p = sub.add_parser("serve", help="run the OPDS + sync server")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8722)
-    p.add_argument("--apply", action="store_true", help="create Zotero highlights (default: dry run)")
+    p.add_argument("--apply", action="store_true", help="apply eligible clipping, progress and finish updates to Zotero (default: dry run)")
     p.add_argument("--pull-every", type=float, metavar="MIN", help="re-pull the tag every MIN minutes")
 
     p = sub.add_parser("build", help="build one attachment's EPUB")
@@ -36,6 +38,10 @@ def main() -> None:
     p = sub.add_parser("import-sd", help="import highlights from a mounted SD card")
     p.add_argument("sd", type=Path)
     p.add_argument("--apply", action="store_true")
+
+    p = sub.add_parser("receipts", help="show Zotero sync status for clippings, reading progress, and completion")
+    p.add_argument("document", nargs="?", help="filter by reader document hash")
+    p.add_argument("--apply-held", action="store_true", help="queue this document’s dry-run and legacy receipts")
 
     sub.add_parser("config", help="print effective configuration")
 
@@ -57,11 +63,17 @@ def main() -> None:
         from .clippings import find_provenance, import_clips, load_stores
 
         for store in load_stores(a.sd):
-            prov = find_provenance(store)
+            prov = find_provenance(store, a.sd)
             if prov:
                 import_clips(prov, store.clips, a.apply)
             else:
-                print(f"skip (not built by xteiro): {store.title}")
+                print(f"skip (unknown or ambiguous EPUB build): {store.title}")
+    if a.cmd == "receipts":
+        from .server import receipts
+
+        if a.apply_held and not a.document:
+            ap.error("--apply-held requires a document hash")
+        print(json.dumps(receipts(a.document, a.apply_held), ensure_ascii=False, indent=2))
     if a.cmd == "config":
         c = config.get()
         for k, v in vars(c).items():

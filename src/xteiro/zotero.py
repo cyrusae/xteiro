@@ -8,6 +8,7 @@ the Web API takes the exact rectangles we computed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -15,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
+import pymupdf
 
 from . import config
 
@@ -48,7 +50,7 @@ class Zotero:
         self.cfg = cfg or config.get()
         if self.cfg.web:
             self.base = f"https://api.zotero.org/users/{self.cfg.zotero_user_id}"
-            headers = {"Zotero-API-Key": self.cfg.zotero_api_key, "Zotero-API-Version": "3"}
+            headers = {"Authorization": f"Bearer {self.cfg.zotero_api_key}", "Zotero-API-Version": "3"}
         else:
             self.base = f"{self.cfg.zotero_local_url}/api/users/0"
             headers = {"Zotero-API-Version": "3"}
@@ -119,10 +121,11 @@ class Zotero:
         """Path to the attachment's PDF: the local storage copy if this machine has
         one, else download it (Web API file endpoint) into the data dir."""
         local = self.cfg.zotero_storage / att["key"] / att.get("filename", "")
-        if att.get("filename") and local.exists():
-            return local
+        if att.get("filename") and local.is_file():
+            if not self.cfg.web or not att.get("md5") or file_md5(local) == att["md5"]:
+                return local
         dest = self.cfg.pdfs / f"{att['key']}.pdf"
-        if dest.exists() and att.get("md5") and _md5(dest) == att["md5"]:
+        if dest.exists() and att.get("md5") and file_md5(dest) == att["md5"]:
             return dest
         dest.parent.mkdir(parents=True, exist_ok=True)
         r = self.http.get(f"{self.base}/items/{att['key']}/file")
@@ -270,10 +273,26 @@ class Zotero:
         return m.group(1)
 
 
-def _md5(path: Path) -> str:
-    import hashlib
+def open_revision(prov: dict, z: Zotero) -> pymupdf.Document:
+    """Open the exact PDF snapshot whose coordinates the EPUB records."""
+    expected = prov.get("source_md5") or prov.get("attachment_md5")
+    if not expected:
+        raise ValueError("build has no PDF fingerprint; review the original PDF before importing")
+    data = Path(prov["pdf"]).read_bytes()
+    if hashlib.md5(data).hexdigest() != expected:
+        raise ValueError("source PDF has changed since this EPUB was built")
+    target = z.get(f"items/{prov['zotero_attachment']}")["data"]
+    current = target.get("md5")
+    if not config.get().web:
+        current = file_md5(z.fetch_pdf(target))
+    if current != expected:
+        raise ValueError("current Zotero attachment differs from the PDF used for this EPUB")
+    return pymupdf.open(stream=data, filetype="pdf")
 
-    return hashlib.md5(path.read_bytes()).hexdigest()
+
+def file_md5(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "md5").hexdigest()
 
 
 def _extra_citekey(extra: str) -> str:

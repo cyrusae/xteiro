@@ -18,24 +18,33 @@ import base64
 import hashlib
 import html
 import json
+import math
 import re
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 from . import config, library, push
+from .storage import exclusive
 from .zotero import Zotero
-from .clippings import Clip, forget_device_clip, import_clips, provenance_for_doc
+from .clippings import Clip, forget_device_clip, import_clips, ledger_lock, provenance_for_doc
 
 LOCK = threading.Lock()
+WORK_AVAILABLE = threading.Event()
 SCHEMA = """
 create table if not exists progress (user text, document text, body text, ts integer,
     primary key (user, document));
 create table if not exists clippings (user text, document text, id text, revision integer,
     deleted integer, item text, primary key (user, document, id));
+create table if not exists reading_jobs (item text not null, kind text not null, revision integer unique,
+    document text not null, percentage real not null, accepted_at integer not null, primary key(item, kind));
+create table if not exists receipts (revision integer primary key, state text not null,
+    attempts integer not null default 0, retry_at integer not null default 0, error text);
+create index if not exists clippings_revision on clippings(revision);
 create table if not exists meta (k text primary key, v text);
 """
 STATUS = {"started": time.time(), "last_pull": None, "last_pull_summary": None, "last_sync": None}
@@ -46,18 +55,121 @@ def db() -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path, check_same_thread=False)
     con.executescript(SCHEMA)
+    if not con.execute("select 1 from meta where k='receipt_migration'").fetchone():
+        with con:
+            # Old rows carry no record of whether --apply was enabled. Require an
+            # explicit replay and never infer a historical instruction to delete.
+            con.execute("begin immediate")
+            if not con.execute("select 1 from meta where k='receipt_migration'").fetchone():
+                con.execute("""insert or ignore into receipts(revision,state)
+                               select revision,'held' from clippings where deleted=0
+                               and substr(id,1,2)!='z-' and json_type(item,'$.start_offset') is not null""")
+                con.execute("insert into meta values ('receipt_migration','1')")
     return con
 
 
 def next_revision(con) -> int:
-    row = con.execute("select v from meta where k='rev'").fetchone()
-    rev = int(row[0]) + 1 if row else 1
-    con.execute("insert or replace into meta values ('rev', ?)", (str(rev),))
-    return rev
+    return int(con.execute("""insert into meta values ('rev','1') on conflict(k)
+                              do update set v=cast(v as integer)+1 returning v""").fetchone()[0])
 
 
 def log(msg: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _clip(item):
+    return Clip(item["spine"], item["start_offset"], item["end_offset"], item.get("created_at", 0),
+                item["id"], item.get("chapter", ""), item.get("text", ""))
+
+
+def _queue_reading(con, item, kind, document, percentage, accepted_at):
+    if kind == "finish" and con.execute(
+        "select 1 from reading_jobs join receipts using(revision) "
+        "where item=? and kind='finish' and state='pending'", (item,)
+    ).fetchone():
+        return  # another 100% upload confirms the same outstanding completion
+    revision = next_revision(con)
+    con.execute("delete from receipts where revision in "
+                "(select revision from reading_jobs where item=? and kind=?)", (item, kind))
+    con.execute("insert or replace into reading_jobs values (?,?,?,?,?,?)",
+                (item, kind, revision, document, percentage, accepted_at))
+    con.execute("insert into receipts(revision,state) values (?,'pending')", (revision,))
+
+
+def _apply_receipt(con, revision):
+    reading = con.execute("select item,kind,percentage,accepted_at from reading_jobs where revision=?",
+                          (revision,)).fetchone()
+    if reading:
+        item, kind, pct, ts = reading
+        if kind == "finish":
+            library.mark_finished(item, True, log=log, accepted_at=ts)
+        else:
+            library.record_progress(item, pct, True, log=log, accepted_at=ts)
+        return
+    row = con.execute("select document,id,deleted,item from clippings where revision=?", (revision,)).fetchone()
+    if row is None:  # superseded while the worker was running
+        return
+    document, cid, deleted, item = row
+    prov = provenance_for_doc(document)
+    if prov is None:
+        raise ValueError("no matching EPUB build")
+    if deleted:
+        if config.get().device_deletes != "delete":
+            raise ValueError("device deletion disabled by current configuration")
+        forget_device_clip(prov, cid, True, log=log, strict=True)
+    else:
+        import_clips(prov, [_clip(json.loads(item))], True, log=log, strict=True)
+
+
+def process_receipts():
+    """Apply due revisions. Keep network requests outside transactions on the sync database."""
+    with exclusive(config.get().cache / ".receipt-worker.lock"), closing(db()) as con:
+        revisions = con.execute("select revision,attempts from receipts where state='pending' and retry_at<=? "
+                                "order by revision", (int(time.time()),)).fetchall()
+        for revision, attempts in revisions:
+            try:
+                _apply_receipt(con, revision)
+            except Exception as exc:
+                delay = min(3600, 30 * 2 ** min(attempts, 7))
+                with con:
+                    con.execute("update receipts set error=?, attempts=attempts+1, retry_at=? where revision=?",
+                                (str(exc)[:512], int(time.time()) + delay, revision))
+                log(f"pending sync receipt {revision}: {exc}")
+            else:
+                with con:
+                    con.execute("update receipts set state='applied', attempts=attempts+1, retry_at=0, error=null "
+                                "where revision=?", (revision,))
+
+
+def receipt_worker():
+    while True:
+        WORK_AVAILABLE.clear()
+        try:
+            process_receipts()
+        except Exception as exc:
+            log(f"receipt worker: {exc}")
+        WORK_AVAILABLE.wait(timeout=30)
+
+
+def receipts(document=None, apply_held=False):
+    with closing(db()) as con:
+        if apply_held:
+            if not document:
+                raise ValueError("specify the document hash to apply held receipts")
+            with con:
+                con.execute("""update receipts set state='pending', retry_at=0 where state='held'
+                               and revision in (select revision from clippings where document=?)""", (document,))
+        con.row_factory = sqlite3.Row
+        clips = con.execute(
+            """select 'clipping' as kind,document,id,deleted,revision,state,attempts,retry_at,error
+               from receipts join clippings using(revision)
+               where (? is null or document=?)""", (document, document))
+        reading = con.execute(
+            """select kind,document,item,percentage,accepted_at,revision,state,attempts,retry_at,error
+               from receipts join reading_jobs using(revision)
+               where (? is null or document=?)""", (document, document))
+        return sorted([dict(row) for rows in (clips, reading) for row in rows], key=lambda r: r["revision"])
+
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -176,18 +288,27 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             ts = int(time.time())
             b["timestamp"] = ts
-            with LOCK:
-                con = db()
-                con.execute("insert or replace into progress values (?,?,?,?)",
-                            (u, b.get("document"), json.dumps(b), ts))
-                con.commit()
-            self.reply(200, {"document": b.get("document"), "timestamp": ts})
-            # "Finish book" on the device sets progress to 100%; the next sync tells us
+            document = b.get("document")
             try:
                 pct = float(b.get("percentage") or 0)
             except (TypeError, ValueError):
                 pct = 0.0
-            if prov := provenance_for_doc(b.get("document", "")):
+            if not math.isfinite(pct):
+                return self.reply(400, {"message": "percentage must be finite"})
+            prov = provenance_for_doc(document)
+            entry = library.load_state().get(prov["zotero_item"]) if prov and self.apply else None
+            with LOCK, closing(db()) as con, con:
+                con.execute("insert or replace into progress values (?,?,?,?)",
+                            (u, document, json.dumps(b), ts))
+                if entry is not None:
+                    item = prov["zotero_item"]
+                    _queue_reading(con, item, "progress", document, pct, ts)
+                    if pct >= 0.999 and not entry.get("finished") and config.get().on_finish != "none":
+                        _queue_reading(con, item, "finish", document, pct, ts)
+            if self.apply:
+                WORK_AVAILABLE.set()
+            self.reply(200, {"document": document, "timestamp": ts})
+            if prov and not self.apply:
                 try:
                     library.record_progress(prov["zotero_item"], pct, self.apply, log=log)
                 except Exception as e:
@@ -208,8 +329,7 @@ class Handler(BaseHTTPRequestHandler):
     def put_clippings(self, user: str, document: str, items: list[dict]):
         new: list[Clip] = []
         gone: list[str] = []
-        with LOCK:
-            con = db()
+        with LOCK, closing(db()) as con, con:
             for it in items:
                 cid = it.get("id") or hashlib.sha1(json.dumps(it, sort_keys=True).encode()).hexdigest()
                 deleted = int(it.get("deleted", 0))
@@ -219,19 +339,27 @@ class Handler(BaseHTTPRequestHandler):
                     old = con.execute("select item from clippings where user=? and document=? and id=?",
                                       (user, document, cid)).fetchone()
                     keep = json.loads(old[0]) if old else keep
+                revision = next_revision(con)
+                con.execute("delete from receipts where revision in (select revision from clippings "
+                            "where user=? and document=? and id=?)", (user, document, cid))
                 con.execute("insert or replace into clippings values (?,?,?,?,?,?)",
-                            (user, document, cid, next_revision(con), deleted, json.dumps(keep, ensure_ascii=False)))
+                            (user, document, cid, revision, deleted, json.dumps(keep, ensure_ascii=False)))
+                eligible = config.get().device_deletes == "delete" if deleted else "start_offset" in it
+                if eligible and not cid.startswith(push.ID_PREFIX):
+                    con.execute("insert into receipts(revision,state) values (?,?)",
+                                (revision, "pending" if self.apply else "held"))
                 if deleted:
                     if not cid.startswith(push.ID_PREFIX):
                         gone.append(cid)
                 elif cid.startswith(push.ID_PREFIX):
                     pass  # came from Zotero in the first place
                 elif "start_offset" in it:
-                    new.append(Clip(it["spine"], it["start_offset"], it["end_offset"], it.get("created_at", 0),
-                                    cid, it.get("chapter", ""), it.get("text", "")))
-            con.commit()
-        self.reply(200, {"accepted": len(items)})
+                    new.append(_clip(keep))
         STATUS["last_sync"] = time.time()
+        if self.apply:
+            WORK_AVAILABLE.set()
+            return self.reply(200, {"accepted": len(items)})
+        self.reply(200, {"accepted": len(items)})
         prov = provenance_for_doc(document) if (new or gone) else None
         if new:
             if prov is None:
@@ -263,11 +391,12 @@ class Handler(BaseHTTPRequestHandler):
         if prov is None:
             return
         try:
-            anns = Zotero(cfg).annotations(prov["zotero_attachment"])
+            with ledger_lock(prov):
+                anns = Zotero(cfg).annotations(prov["zotero_attachment"])
+                pushes, missed = push.zotero_clips(prov, anns)
         except Exception as e:  # Zotero down: sync the rest, try again next time
             log(f"couldn't read Zotero annotations for {prov['zotero_item']}: {e}")
             return
-        pushes, missed = push.zotero_clips(prov, anns)
         want = {p.id: p.item() for p in pushes}
         added = changed = removed = 0
         with LOCK:
@@ -464,10 +593,14 @@ def serve(host: str, port: int, apply: bool, pull_every: float | None) -> None:
     cfg = config.get()
     if cfg.sync_user and not cfg.sync_password:
         raise SystemExit("XTEIRO_SYNC_USER set without XTEIRO_SYNC_PASSWORD")
+    httpd = ThreadingHTTPServer((host, port), Handler)
     Handler.apply = apply
+    if apply:
+        threading.Thread(target=receipt_worker, daemon=True).start()
     if pull_every:
         threading.Thread(target=puller, args=(pull_every,), daemon=True).start()
     log(f"xteiro on http://{host}:{port}  data={cfg.data_dir}  zotero={'web' if cfg.web else 'local'}  "
         f"writes={'on' if apply else 'dry run'}  auth={'user ' + cfg.sync_user if cfg.sync_user else 'open'}  "
         f"pull={'every %g min' % pull_every if pull_every else 'off'}")
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    with httpd:
+        httpd.serve_forever()

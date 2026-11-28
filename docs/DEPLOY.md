@@ -29,6 +29,7 @@ docker compose logs -f
 - Data is kept in `./data` (EPUB library, provenance, import ledgers, sync database). Back up this directory; it is what lets highlights from old builds still map back.
 - The default command is `serve --apply --pull-every 15`: re-pull the tag/collection every 15 minutes, write highlights to Zotero, and apply `XTEIRO_ON_FINISH` when a book is finished.
 - One-off commands: `docker compose run --rm xteiro pull`, `docker compose run --rm xteiro config`.
+- Inspect clipping, progress, and finish receipts with `docker compose run --rm xteiro receipts`. Pending operations resume when the apply-mode server starts.
 - Health: `GET /healthcheck`; a JSON summary of the last pull and sync is at `GET /status`.
 
 ## Without Docker (systemd)
@@ -59,7 +60,9 @@ Plain HTTP, intended for a trusted LAN. KOSync sends an MD5 of the password, and
 
 ## Moving from the laptop
 
-Copy the laptop's `cache/` (provenance, ledgers, `library.json`, `sync.sqlite3`) and `out/library/` into the server's data directory as `data/cache/` and `data/out/library/`. Paths inside `provenance.json` point at the laptop's PDFs; the server rebuilds anything it can't find on the next pull, and the ledgers carry over so nothing is imported twice. Alternatively start fresh: books need to be re-downloaded on the device, since a rebuilt EPUB has a new document id.
+Stop the source server and any active pulls before copying the data directory. Preserve `cache/` (including archived builds, ledgers, the sync database, and pending receipts), `out/library/`, and any downloaded `pdfs/`. Start the destination with the same Zotero library and review its finish and deletion settings before enabling writes. Pending work resumes under the destination settings.
+
+Archived provenance records the absolute PDF path. To keep an existing reader copy usable, make the same PDF bytes available at that path inside the destination runtime, for example through a read-only bind mount. If the paths must change, run `docker compose run --rm xteiro pull --force` and download the rebuilt EPUBs. A normal pull can skip an existing EPUB when its stored metadata is current. A forced rebuild creates provenance for the new build. Old reader copies still need their matching archived provenance and PDF.
 
 ## Verified (2026-11-24, Docker 29.8 on macOS)
 

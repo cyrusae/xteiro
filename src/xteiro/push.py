@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import pymupdf
 
 from . import config
+from .zotero import Zotero, open_revision
 
 ID_PREFIX = "z-"  # clipping ids we mint for Zotero annotations ("z-<annotation key>")
 COVER = 0.5  # share of a word's box an annotation must cover to include the word
@@ -113,16 +114,16 @@ def zotero_clips(prov: dict, annotations: list[dict]) -> tuple[list[Push], list[
     import time
 
     skip = from_device(prov)
-    pdf = pymupdf.open(prov["pdf"])
-    idx = _word_index(prov)
-    pushes, missed = [], []
-    for a in annotations:
-        if a["key"] in skip:
-            continue
-        created = int(time.time())
-        got = map_annotation(prov, pdf, a, created, _idx=idx)
-        if got:
-            pushes += got
-        else:
-            missed.append(a)
+    with open_revision(prov, Zotero()) as pdf:
+        idx = _word_index(prov)
+        pushes, missed = [], []
+        for a in annotations:
+            if a["key"] in skip:
+                continue
+            created = int(time.time())
+            got = map_annotation(prov, pdf, a, created, _idx=idx)
+            if got:
+                pushes += got
+            else:
+                missed.append(a)
     return pushes, missed

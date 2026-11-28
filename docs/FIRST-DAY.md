@@ -1,6 +1,6 @@
 # First day with the X4
 
-Everything below has been verified in the CrossNext simulator. This list is what only real hardware can answer. Allow 15–20 minutes. Write the results down; they decide what to work on next.
+The simulator tests cover highlight upload and finish reporting. Use the physical reader to check Wi-Fi, panel rendering, page-turn speed, and the full round trip to your Zotero library. Allow 15–20 minutes and record the results in the table below.
 
 ## 0. Before you start (laptop)
 
@@ -33,14 +33,15 @@ Set `XTEIRO_SYNC_USER` / `XTEIRO_SYNC_PASSWORD` in `.env` first if you want auth
 | 3 | Open *Modification*, jump via Contents to chapter 5, page forward 10 times | Seconds to open a chapter; page-turn lag | |
 | 4 | Find a page with ∃, ⟨e,t⟩ or ⟦ ⟧ | All glyphs render (no �), size readable | |
 | 5 | Find a tree or brace display (e.g. 2.4, example (79)) | Image is legible at panel resolution | |
-| 6 | Highlight a sentence (long-press, drag, *Save quote*), then **… → Sync Progress** | Server log shows the mapping; highlight appears in Zotero on the right words | |
+| 6 | Highlight a sentence (long-press, drag, *Save quote*), then **… → Sync Progress** | `xteiro receipts` shows `applied` and the highlight appears on the selected words in Zotero | |
 | 7 | In Zotero, highlight a sentence in the same PDF; sync on the device again | It appears highlighted on the device | |
 | 8 | Delete the device highlight from #6 (Quotes list, long-press), sync | With `XTEIRO_DEVICE_DELETES=delete`, gone from Zotero | |
 | 9 | Read a few pages, sync | Zotero Extra shows `Xteink-Progress: N%` | |
-| 10 | General feel: Aporetic Serif at your preferred size | Too wide/narrow? Worth a custom condensed build? | |
+| 10 | On the short paper, choose **Finish book**, reopen it, and sync | With the default finish settings, `xteiro receipts` shows `finish` as `applied` and the paper has the `xteink-read` tag in Zotero | |
+| 11 | General feel: Aporetic Serif at your preferred size | Too wide/narrow? Worth a custom condensed build? | |
 
 ## 4. If something goes wrong
 
 - Server side: everything is logged by `xteiro serve`; `curl http://<laptop-ip>:8722/status` shows the last pull/sync.
 - Device side: CrossNext writes logs to the SD card (`/.crosspoint/`); copy them off and share.
-- A highlight that "didn't arrive": check that the EPUB on the device came from the current library (rebuilt books get new document ids; old copies still map via `cache/<attachment>/builds/`).
+- For a missing highlight, run `xteiro receipts` against the server’s data directory. A pending receipt shows the last import error. A held receipt came from a dry run or an older database. If there is no receipt for the clip, check the reader’s sync settings and the server log.

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pymupdf
 
-from .zotero import Item, Zotero
+from .zotero import Item, Zotero, file_md5
 from .extract import Doc, Figure, Para, extract, word_rects
 
 from . import config, cover
@@ -320,12 +320,15 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 12
+BUILDER_VERSION = 13
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:
     """label: short text for the cover's tab (the Zotero collection)."""
     item = item or Zotero().load(attachment_key)
+    source_md5 = file_md5(item.pdf)
+    if item.attachment_md5 and source_md5 != item.attachment_md5:
+        raise ValueError("local PDF differs from Zotero attachment revision; refresh the stored file")
     doc = extract(str(item.pdf))
     pdf = pymupdf.open(item.pdf)
     lang = (item.language or "en").split("-")[0].lower()[:2] or "en"
@@ -493,6 +496,8 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None, label: st
         )
         for name, data in files.items():
             z.writestr(f"OEBPS/{name}", data, compress_type=zipfile.ZIP_DEFLATED)
+    if file_md5(item.pdf) != source_md5:
+        raise ValueError("PDF changed during EPUB conversion; retry the build")
     epub.write_bytes(buf.getvalue())
 
     prov = {
@@ -500,6 +505,7 @@ def build(attachment_key: str, outdir: Path, item: Item | None = None, label: st
         "filename_hash": hashlib.md5(epub.name.encode()).hexdigest(),
         "builder_version": BUILDER_VERSION,
         "attachment_md5": item.attachment_md5,
+        "source_md5": source_md5,
         "zotero_item": item.key,
         "zotero_attachment": item.attachment_key,
         "pdf": str(item.pdf),

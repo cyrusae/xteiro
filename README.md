@@ -40,13 +40,13 @@ Every *Sync Progress* also brings the book's Zotero highlights and underlines on
 - **Deleting on the device**: by default Zotero is left alone. With `XTEIRO_DEVICE_DELETES=delete`, deleting a device-made highlight also deletes the Zotero highlight xteiro created for it. Highlights that already existed in Zotero (linked rather than created) and ones that came from Zotero are never deleted.
 - **Reading progress**: every sync records it (shown in the catalog as "42% read"); it's written to the item's Extra field as `Xteink-Progress: 42% (2026-11-24)` when it moves by 5% or more, on finishing, or on a new day. `XTEIRO_PROGRESS_FIELD=` turns the Zotero write off.
 - **Covers**: each EPUB gets a generated title card: a bold black-and-white pattern (family and parameters picked from the Zotero key, so neighbours differ), a tab with the collection, the title, and author · year. Deterministic, so rebuilds don't change it. Set `XTEIRO_COVER_FONT` to a .ttf on servers without DejaVu/Helvetica.
-- **Rebuilt books** keep their old provenance under `cache/<attachment>/builds/<document id>.json`, so a copy already on the device still syncs correctly after a rebuild.
+- **Rebuilt books** keep their old provenance under `cache/<attachment>/builds/<document id>.json`, so a binary-matched device copy can still sync after an EPUB rebuild from the same PDF. Imports check the source bytes and the current Zotero attachment revision. A replaced PDF or missing fingerprint leaves the receipt pending for review.
 
 ![Covers](docs/img/covers.png)
 
 ### Tag, collection and "read" disagreeing
 
-Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. Finishing it again re-applies `XTEIRO_ON_FINISH`. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).
+Selection is the **union** of `XTEIRO_TAG` and `XTEIRO_COLLECTION`. The finished tag (`xteink-read`) is history, not a filter: if a paper carries it *and* is tagged/in the collection, it's sent (you put it back, so presumably you want to reread it) and shows as "read before" in the catalog. Set `XTEIRO_SKIP_FINISHED=1` to make the finished tag win instead. An item pruned and later re-added can trigger the finish action again. An item retained with its catalog finish marker keeps that marker when reopened. Highlights go in with `XTEIRO_HIGHLIGHT_COLOR` (Zotero color name or `#rrggbb`).
 
 Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**. When the device arrives: **[docs/FIRST-DAY.md](docs/FIRST-DAY.md)**.
 
@@ -56,11 +56,21 @@ Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**. When the 
 |---|---|
 | `xteiro pull [--force] [--no-prune]` | Build/refresh EPUBs for everything tagged `XTEIRO_TAG` or in `XTEIRO_COLLECTION`; rebuilds when the PDF or the builder changes, drops books no longer selected. |
 | `xteiro serve [--apply] [--pull-every MIN]` | OPDS catalog + KOSync progress + CrossPoint clipping sync. Without `--apply`, highlights are mapped and logged but not written. |
+| `xteiro receipts [DOCUMENT]` | Show clipping, progress, and finish receipts with their state, attempt count, and last error. |
+| `xteiro receipts DOCUMENT --apply-held` | Queue held clips for this book. An apply-mode server processes them on its next pass. |
 | `xteiro import-sd <sd_root> [--apply]` | Import highlights from a mounted SD card instead of Wi-Fi. |
 | `xteiro build <attachment_key>` | Build one EPUB (debugging). |
 | `xteiro config` | Show effective configuration. |
 
 Configuration is all environment variables (or `.env`); see `.env.example` and `src/xteiro/config.py`.
+
+### Recovering a sync
+
+The reader can disconnect as soon as xteiro acknowledges the upload. In apply mode a worker imports the saved revision, checkpoints each PDF page, and retries failures after 30 seconds with increasing delays up to an hour. Restarting the server resumes pending work. Run `xteiro receipts` in the same data directory to inspect the results.
+
+For a cataloged book, the server also saves progress and finish work before acknowledging an apply-mode sync. A newer percentage replaces the pending percentage for the same Zotero item. An accepted finish has its own receipt, so opening an earlier page cannot cancel it. If a finish removes the book from the catalog while its progress field is still pending, the worker can finish that write without adding the book back. Progress-field dates use the time of the upload. The worker uses the current Zotero settings when it retries.
+
+Dry-run clips and eligible live clips from older databases appear as `held`. To queue those clips, inspect the receipts for the document, then run `xteiro receipts DOCUMENT --apply-held`. Dry-run reading updates and pre-upgrade progress snapshots have no replayable progress or finish receipt. Historical deletions are excluded from migration because their original deletion policy is unknown. A subsequent device revision supersedes the previous receipt.
 
 ## How it works
 
@@ -69,16 +79,16 @@ Configuration is all environment variables (or `.env`); see `.env.example` and `
 - **`extract.py`** rebuilds text from the PDF's glyph geometry (two columns, sub/superscripts, TeX accents, ligatures, dehyphenation, footnotes, captions, bold and letter-spaced small-caps headings). Things that only make sense as laid out become images with their text as alt text: display equations, tables, figures, syntax trees, big-brace displays and interlinear glosses; framed prose stays text. Every character keeps its PDF page and box.
 - **`build.py`** writes an EPUB3 (full metadata, Zotero key as identifier, generated cover from `cover.py`; chapters follow the PDF outline when there is one, with a nested table of contents, else detected headings) plus `cache/<attachment>/provenance.json`: for each chapter, each block's character offsets *counted exactly the way CrossNext's parser counts them*, and each word's PDF rectangles. It also records the book's CrossNext document ids (partial-MD5 and filename hash).
 - **On the device**, a highlight is stored as (chapter, start codepoint, end codepoint, text) and uploaded on *Sync Progress*.
-- **`server.py`** receives it, finds the book by document id, **`clippings.py`** maps offsets → words → PDF rects, checks the text matches, and creates the Zotero highlight once (ledger in `cache/<attachment>/imported.json`; an identical existing highlight is linked instead of duplicated).
+- **`server.py`** receives it, finds the book by document id, **`clippings.py`** maps offsets → words → PDF rects, checks the text matches, and checkpoints each created or linked page in `cache/<attachment>/imported.json`. An ambiguous match stays pending for review.
 - **`push.py`** does the reverse for Zotero → device: Zotero highlight rectangles → the EPUB words they cover → clippings the device downloads on the next sync.
 - **`library.py`** keeps the library in step with the tag/collection and handles finishing and reading progress.
 - Zotero writes: with a Web API key, highlights are created with the exact rectangles; with the local desktop API (read-only), via `zotero-cli`, which places them by searching the page text.
 
-## Status (2026-11-24)
+## Status (2026-11-26)
 
-Verified against the real CrossNext firmware (desktop simulator) and the real Zotero library: build → OPDS → highlight → Wi-Fi sync → Zotero annotation on the right words (Web API, exact rectangles); Zotero highlights → device; device deletion → Zotero deletion; finish book → tag removed; reading progress → Extra. The Docker image runs the same flow end to end (see DEPLOY.md). Regression suite: 15 real documents including a 327-page book (`tests/README.md`).
+The reliability audit’s seven findings and the follow-up work on offline completion have implementations and regression tests. The latest runs passed 79 default tests, 105 corpus checks across 15 documents, and two CrossNext simulator tests. The restart tests use a fake Zotero backend. [Audit and verification record](docs/SYNC-AUDIT.md)
 
-Not yet verified on hardware: see **[docs/FIRST-DAY.md](docs/FIRST-DAY.md)** (OPDS menu location, chapter load speed on the ESP32, how fonts and images look on the panel).
+The November 24 checks exercised highlight and progress writes against a live Zotero library and tested the Docker deployment. Testing the updated version with a physical X4 Pro and a live Zotero library is still outstanding. [Deployment record](docs/DEPLOY.md) · [First-day checklist](docs/FIRST-DAY.md)
 
 Known gaps:
 
@@ -99,6 +109,8 @@ Known gaps:
 - Limits: 1024 clippings/book on the X4 Pro (ESP32-S3), 4 KiB per clipping, selections ≤ 3 pages / 240 words.
 
 Simulator setup and patches: `tools/SIMULATOR.md`.
+
+The [sync reliability audit](docs/SYNC-AUDIT.md) tracks failure cases, regression tests, and remaining work on import recovery.
 
 ## Tests
 

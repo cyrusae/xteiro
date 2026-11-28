@@ -14,11 +14,13 @@ from __future__ import annotations
 import json
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import config
 from .build import BUILDER_VERSION, build
 from .zotero import Zotero
+from .storage import exclusive
 
 
 def state_path() -> Path:
@@ -36,6 +38,20 @@ def save_state(state: dict) -> None:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
     tmp.replace(p)
+
+
+@contextmanager
+def _edit_catalog():
+    with exclusive(config.get().cache / ".catalog.lock"):
+        state = load_state()
+        yield state
+        save_state(state)
+
+
+def _update_entry(key, changes):
+    with _edit_catalog() as state:
+        if key in state:
+            state[key].update(changes)
 
 
 def selected_items(z: Zotero, cfg: config.Config, log=print) -> list[dict]:
@@ -66,37 +82,50 @@ def selected_items(z: Zotero, cfg: config.Config, log=print) -> list[dict]:
 PROGRESS_STEP = 0.05  # write to Zotero when progress moves this much (or a day passes)
 
 
-def record_progress(item_key: str, pct: float, apply: bool, log=print) -> None:
+def record_progress(item_key: str, pct: float, apply: bool, log=print, *, accepted_at: int | None = None) -> None:
     """Keep the latest reading progress in library.json (shown in the catalog) and,
     throttled, in the item's Extra field as e.g. 'Xteink-Progress: 62% (2026-11-24)'."""
+    with exclusive(config.get().cache / ".reading.lock"):
+        _record_progress(item_key, pct, apply, log, accepted_at)
+
+
+def _record_progress(item_key, pct, apply, log, accepted_at):
     cfg = config.get()
-    state = load_state()
-    ent = state.get(item_key)
-    if ent is None:
+    ent = load_state().get(item_key)
+    if ent is None and accepted_at is None:
         return
+    ent = ent or {}  # a queued write can outlive its catalog entry
     pct = max(0.0, min(1.0, pct))
-    today = time.strftime("%Y-%m-%d")
-    ent["progress"], ent["progress_at"] = pct, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    today = time.strftime("%Y-%m-%d", time.localtime(accepted_at))
+    changes = {"progress": pct, "progress_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(accepted_at))}
     last = ent.get("progress_written")  # [pct, date]
     due = cfg.progress_field and (last is None or abs(pct - last[0]) >= PROGRESS_STEP
                                   or (pct >= 0.999) != (last[0] >= 0.999) or (last[1] != today and pct != last[0]))
-    if due:
-        value = f"{round(pct * 100)}% ({today})"
-        if apply:
-            Zotero(cfg).set_extra_field(item_key, cfg.progress_field, value)
-            ent["progress_written"] = [pct, today]
-            log(f"progress {item_key}: {cfg.progress_field}: {value}")
-        else:
-            log(f"progress {item_key}: would set {cfg.progress_field}: {value} (dry run)")
-    state[item_key] = ent
-    save_state(state)
+    try:
+        if due:
+            value = f"{round(pct * 100)}% ({today})"
+            if apply:
+                Zotero(cfg).set_extra_field(item_key, cfg.progress_field, value)
+                changes["progress_written"] = [pct, today]
+                log(f"progress {item_key}: {cfg.progress_field}: {value}")
+            else:
+                log(f"progress {item_key}: would set {cfg.progress_field}: {value} (dry run)")
+    finally:
+        _update_entry(item_key, changes)
 
 
-def mark_finished(item_key: str, apply: bool, log=print) -> None:
+def mark_finished(item_key: str, apply: bool, log=print, *, accepted_at: int | None = None) -> None:
     """Device said the book is finished: tidy Zotero per XTEIRO_ON_FINISH."""
+    with exclusive(config.get().cache / ".reading.lock"):
+        _mark_finished(item_key, apply, log, accepted_at)
+
+
+def _mark_finished(item_key, apply, log, accepted_at):
     cfg = config.get()
-    state = load_state()
-    ent = state.get(item_key, {})
+    ent = load_state().get(item_key)
+    if ent is None and accepted_at is None:
+        return
+    ent = ent or {}
     if ent.get("finished"):
         return
     if cfg.on_finish == "none":
@@ -125,13 +154,16 @@ def mark_finished(item_key: str, apply: bool, log=print) -> None:
         log(f"finished {item_key} {title!r}: would {what or 'do nothing'} (dry run)")
         return
     z.retag(item_key, add=add, remove=remove, remove_from=leave)
-    ent["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    state[item_key] = ent
-    save_state(state)
+    _update_entry(item_key, {"finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(accepted_at))})
     log(f"finished {item_key} {title!r}: {what or 'no change'}")
 
 
 def pull(prune: bool = True, force: bool = False, log=print) -> dict:
+    with exclusive(config.get().cache / ".pull.lock"):
+        return _pull(prune, force, log)
+
+
+def _pull(prune, force, log):
     cfg = config.get()
     z = Zotero(cfg)
     lib = cfg.library_dir
@@ -160,8 +192,7 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             read_before = bool(cfg.finished_tag) and cfg.finished_tag in {t["tag"] for t in it["data"].get("tags", [])}
             if fresh and not force:
                 if prev.get("collections") != cols or prev.get("read_before") != read_before:
-                    prev["collections"], prev["read_before"] = cols, read_before  # no rebuild needed
-                    save_state(state)
+                    _update_entry(key, {"collections": cols, "read_before": read_before})
                 summary["unchanged"].append(key)
                 continue
             log(f"  build {key} {title[:60]!r}")
@@ -169,15 +200,15 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             epub = build(att["key"], lib, item=item, label=cols[-1] if cols else None)
             if prev.get("epub") and prev["epub"] != epub.name:
                 (lib / prev["epub"]).unlink(missing_ok=True)
-            state[key] = {
+            fields = {
                 "collections": cols, "read_before": read_before,
                 "attachment": att["key"], "md5": md5, "builder_version": BUILDER_VERSION, "epub": epub.name,
                 "title": item.title, "creators": item.creators, "date": item.date, "abstract": item.abstract,
                 "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                **{k: prev[k] for k in ("progress", "progress_at", "progress_written", "finished") if k in prev},
                 "added": prev.get("added") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
-            save_state(state)
+            with _edit_catalog() as latest:
+                latest.setdefault(key, {}).update(fields)
             summary["built"].append(key)
         except Exception as e:  # one bad PDF shouldn't stop the rest
             log(f"  FAILED {key} {title[:50]!r}: {e}")
@@ -185,12 +216,13 @@ def pull(prune: bool = True, force: bool = False, log=print) -> dict:
             summary["failed"].append(key)
 
     if prune:
-        for key in [k for k in state if k not in seen]:
-            ent = state.pop(key)
-            (lib / ent.get("epub", "")).unlink(missing_ok=True)
-            log(f"  removed {key} {ent.get('title', '')[:50]!r} (tag gone)")
-            summary["removed"].append(key)
-        save_state(state)
+        with _edit_catalog() as state:
+            for key in [k for k in state if k not in seen]:
+                ent = state.pop(key)
+                if ent.get("epub"):
+                    (lib / ent["epub"]).unlink(missing_ok=True)
+                log(f"  removed {key} {ent.get('title', '')[:50]!r} (tag gone)")
+                summary["removed"].append(key)
 
     log("pull: " + ", ".join(f"{k} {len(v)}" for k, v in summary.items()))
     return summary
