@@ -5,7 +5,8 @@
   * CrossPoint Sync (KOSync progress + /api/v1/clippings, sync_version 2):
     "Sync Progress" on the device uploads that book's highlights, which are
     mapped back to the PDF and created in Zotero.
-  * Optionally re-pulls the tag every N minutes (--pull-every).
+  * Optionally re-pulls the tag every N minutes (--pull-every); opening
+    "Refresh from Zotero" in the catalog (/opds/refresh) pulls right away.
 
 Stdlib only (http.server + sqlite3); state in <data>/cache/sync.sqlite3.
 Plain HTTP for a trusted LAN: KOSync sends only an MD5 of the password and OPDS
@@ -47,7 +48,9 @@ create table if not exists receipts (revision integer primary key, state text no
 create index if not exists clippings_revision on clippings(revision);
 create table if not exists meta (k text primary key, v text);
 """
-STATUS = {"started": time.time(), "last_pull": None, "last_pull_summary": None, "last_sync": None}
+STATUS = {"started": time.time(), "last_pull": None, "last_pull_summary": None, "last_pull_error": None,
+          "pulling": False, "last_sync": None}
+PULLING = threading.Lock()  # one pull at a time in this process (library.pull also locks across processes)
 
 
 def db() -> sqlite3.Connection:
@@ -435,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
     # /opds/collections         one entry per Zotero collection
     # /opds/collection/<name>   books in that collection
     # /opds/search?q=           title/author/collection/abstract match
+    # /opds/refresh             start a Zotero pull in the background, report status
     # Every book list is paged (PAGE_SIZE per page, rel=next/previous).
     PAGE_SIZE = 20
     NEW_DAYS = 14
@@ -453,7 +457,18 @@ class Handler(BaseHTTPRequestHandler):
                 ("New", "/opds/new", f"Added in the last {self.NEW_DAYS} days"),
                 ("By collection", "/opds/collections", "Grouped by Zotero collection"),
                 ("All", "/opds/all", f"{len(books)} papers, A-Z"),
+                ("Refresh from Zotero", "/opds/refresh", self.pull_status()),
             ], self_path="/opds")
+        if path == "/opds/refresh":
+            started = self.command == "GET" and start_pull()
+            if started:
+                log("pull requested from the catalog")
+            msg = "Pull started" if started else "Pull already running" if STATUS["pulling"] else "Pull not started"
+            return self.nav_feed("urn:xteiro:refresh", "Refresh from Zotero", [
+                (msg, "/opds/new", "New papers appear under New once built; "
+                                   "reopen this page to check progress. " + self.pull_status()),
+                ("Back to catalog", "/opds", ""),
+            ], self_path="/opds/refresh")
         if path == "/opds/search.xml":
             base = self.base_url()
             return self.reply(200, (
@@ -505,6 +520,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.book_feed("urn:xteiro:search", f"Search: {q.get('q', '')}", hits, books, page,
                                   "/opds/search?q=" + quote(q.get("q", "")))
         return self.reply(404, {"message": "not found"})
+
+    @staticmethod
+    def pull_status() -> str:
+        if STATUS["pulling"]:
+            return "Pulling now..."
+        if STATUS["last_pull_error"]:
+            return f"Last pull failed: {STATUS['last_pull_error'][:80]}"
+        if not STATUS["last_pull"]:
+            return "Not pulled since the server started"
+        mins = int((time.time() - STATUS["last_pull"]) // 60)
+        ago = "just now" if mins < 1 else f"{mins} min ago" if mins < 120 else f"{mins // 60} h ago"
+        summ = STATUS["last_pull_summary"] or {}
+        counts = ", ".join(f"{len(v)} {k}" for k, v in summ.items() if v and k != "unchanged")
+        return f"Last pulled {ago}" + (f" ({counts})" if counts else "")
 
     def _feed(self, fid: str, title: str, kind: str, self_path: str, entries: list[str], extra_links: str = "") -> None:
         base = self.base_url()
@@ -579,13 +608,34 @@ class Handler(BaseHTTPRequestHandler):
             "Last-Modified": formatdate(path.stat().st_mtime, usegmt=True)})
 
 
+def run_pull() -> bool:
+    """Pull the tag/collection now; False if a pull is already running here."""
+    if not PULLING.acquire(blocking=False):
+        return False
+    STATUS["pulling"] = True
+    try:
+        STATUS["last_pull_summary"] = library.pull(log=log)
+        STATUS["last_pull"], STATUS["last_pull_error"] = time.time(), None
+    except Exception as e:  # Zotero unreachable etc.: try again next round
+        STATUS["last_pull_error"] = str(e)
+        log(f"pull failed: {e}")
+    finally:
+        STATUS["pulling"] = False
+        PULLING.release()
+    return True
+
+
+def start_pull() -> bool:
+    """Kick off a pull in the background; False if one is already running."""
+    if PULLING.locked():
+        return False
+    threading.Thread(target=run_pull, daemon=True).start()
+    return True
+
+
 def puller(every_min: float) -> None:
     while True:
-        try:
-            STATUS["last_pull_summary"] = library.pull(log=log)
-            STATUS["last_pull"] = time.time()
-        except Exception as e:  # Zotero unreachable etc.: try again next round
-            log(f"pull failed: {e}")
+        run_pull()
         time.sleep(every_min * 60)
 
 

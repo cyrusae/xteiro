@@ -134,7 +134,7 @@ def _feed(base, path):
 def test_opds_navigation_and_paging(srv):
     base, _ = srv
     titles, links, hdr, entries = _feed(base, "/opds")
-    assert titles == ["New", "By collection", "All"]
+    assert titles == ["New", "By collection", "All", "Refresh from Zotero"]
     assert "kind=navigation" in hdr["Content-Type"]
     assert links["search"].endswith("/opds/search.xml")
     # All: 45 papers, 20 per page, A-Z
@@ -147,6 +147,35 @@ def test_opds_navigation_and_paging(srv):
     assert tc == ["Even (23)", "Odd (22)"]
     te, _, _, _ = _feed(base, "/opds/collection/Odd")
     assert len(te) == 20 and all(int(t.split()[-1]) % 2 for t in te)
+
+
+def test_opds_refresh_pulls_in_background(srv, monkeypatch):
+    from xteiro import library, server
+
+    base, _ = srv
+    release, entered, pulls = threading.Event(), threading.Event(), []
+
+    def fake_pull(log=print, **kw):
+        pulls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return {"built": ["NEW00001"], "unchanged": [], "skipped": [], "failed": [], "removed": []}
+
+    monkeypatch.setattr(library, "pull", fake_pull)
+    titles, _, hdr, entries = _feed(base, "/opds/refresh")
+    assert titles[0] == "Pull started" and "kind=navigation" in hdr["Content-Type"]
+    assert entered.wait(5)
+    titles, _, _, _ = _feed(base, "/opds/refresh")  # second tap while the first pull runs
+    assert titles[0] == "Pull already running"
+    st, raw, _ = req(f"{base}/status")
+    assert json.loads(raw)["pulling"] is True
+    release.set()
+    for _ in range(100):
+        if not server.STATUS["pulling"]:
+            break
+        threading.Event().wait(0.05)
+    assert pulls == [1] and server.STATUS["last_pull_error"] is None
+    assert "1 built" in server.Handler.pull_status()
 
 
 def test_opds_search_and_download(srv):

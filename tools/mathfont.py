@@ -126,7 +126,10 @@ def subset(font: TTFont) -> None:
     from fontTools import subset as ftsubset
 
     opts = ftsubset.Options()
-    opts.layout_features = ["*"]
+    # Default layout features only (kern, liga, mark, ccmp, …). "*" keeps every stylistic set and
+    # character variant, and their GSUB closure drags in nearly all glyphs: Iosevka-based families
+    # stayed at ~20k glyphs / 2.7 MB per style, and four such styles overran the X4 Pro's 8 MB PSRAM
+    # (italic rendered blank). Default features: ~4.8k glyphs / ~570 KB, same cmap coverage.
     opts.name_IDs = ["*"]
     opts.notdef_outline = True
     opts.glyph_names = False

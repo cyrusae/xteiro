@@ -23,12 +23,13 @@ Set `XTEIRO_SYNC_USER` / `XTEIRO_SYNC_PASSWORD` in `.env` first if you want auth
 1. **Settings → Connectivity → Wi-Fi**: join your network.
 2. **Settings → Connectivity → OPDS Servers**: add `http://<laptop-ip>:8722/opds` (+ user/password).
 3. **Settings → Connectivity → CrossPoint Sync**: server `http://<laptop-ip>:8722`, type **Other**, match **Binary**, **Sync Clippings** on, same user/password.
+4. **Settings → System → Home Menu → Show / Hide Menu Items**: hide a row (e.g. Reading Stats or Games), then show **Plugins**. Home holds at most seven rows and all seven are filled by default, so the OPDS entry stays hidden until a slot is free. The row is labelled **OPDS Browser** when plugins are off and **Plugins** when they're on; with plugins on, your OPDS server is the first row inside it.
 
 ## 3. Checks
 
 | # | Do | Look for | Result |
 |---|---|---|---|
-| 1 | Find the OPDS browser (home menu, or Apps → first row) | Where it lives; does it show *New / By collection / All* and search? | |
+| 1 | Open the OPDS browser: Home → **Plugins** → first row (or Home → **OPDS Browser** if plugins are off) | Does it show *New / By collection / All* and search? | |
 | 2 | Download *Modification* and one short paper | Download time; covers show on home and in the library | |
 | 3 | Open *Modification*, jump via Contents to chapter 5, page forward 10 times | Seconds to open a chapter; page-turn lag | |
 | 4 | Find a page with ∃, ⟨e,t⟩ or ⟦ ⟧ | All glyphs render (no �), size readable | |

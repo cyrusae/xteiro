@@ -55,7 +55,7 @@ Running on a server instead: see **[docs/DEPLOY.md](docs/DEPLOY.md)**. When the 
 | | |
 |---|---|
 | `xteiro pull [--force] [--no-prune]` | Build/refresh EPUBs for everything tagged `XTEIRO_TAG` or in `XTEIRO_COLLECTION`; rebuilds when the PDF or the builder changes, drops books no longer selected. |
-| `xteiro serve [--apply] [--pull-every MIN]` | OPDS catalog + KOSync progress + CrossPoint clipping sync. Without `--apply`, highlights are mapped and logged but not written. |
+| `xteiro serve [--apply] [--pull-every MIN]` | OPDS catalog + KOSync progress + CrossPoint clipping sync. Without `--apply`, highlights are mapped and logged but not written. The catalog's "Refresh from Zotero" entry (`/opds/refresh`) starts a pull on demand. |
 | `xteiro receipts [DOCUMENT]` | Show clipping, progress, and finish receipts with their state, attempt count, and last error. |
 | `xteiro receipts DOCUMENT --apply-held` | Queue held clips for this book. An apply-mode server processes them on its next pass. |
 | `xteiro import-sd <sd_root> [--apply]` | Import highlights from a mounted SD card instead of Wi-Fi. |
