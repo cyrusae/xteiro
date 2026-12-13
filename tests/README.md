@@ -8,7 +8,7 @@
 
 Nothing in the suite writes to Zotero or the real `cache/`; each test gets its own data dir.
 
-**Keeping it current.** When a paper breaks something, add it to `corpus.toml` with a note and a `must`/`must_not` string that pins the fix, then fix it. When the firmware changes (new release, menus move), re-run `--sim`; the touch scripts in `test_sim.py` are the only layout-dependent part. When the clipping store format changes, capture a new fixture (see `fixtures/`). Bump `BUILDER_VERSION` in `build.py` whenever extraction output changes so `xteiro pull` rebuilds.
+**Keeping it current.** When a paper breaks something, add it to `corpus.toml` with a note and a `must`/`must_not` string that pins the fix (or `same_para`/`split_para` pairs for reading-flow bugs), then fix it. `xteiro layout <key> --pages N --png 90` shows how the extractor read a page. When the firmware changes (new release, menus move), re-run `--sim`; the touch scripts in `test_sim.py` are the only layout-dependent part. When the clipping store format changes, capture a new fixture (see `fixtures/`). Bump `BUILDER_VERSION` in `build.py` whenever extraction output changes so `xteiro pull` rebuilds.
 
 The corpus PDFs aren't committed. They're found under `ZOTERO_STORAGE/<attachment key>/` or `XTEIRO_TEST_CORPUS/<key>.pdf`; missing ones are skipped.
 

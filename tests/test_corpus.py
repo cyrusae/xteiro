@@ -10,6 +10,8 @@ path), then check the invariants the highlight round trip depends on:
   * the clip a device would send for a sampled span is accepted by verify() and
     maps to exactly those words' rects, with matching text
   * must / must_not strings from corpus.toml
+  * reading flow: whole captions, subfigure labels kept with their figure,
+    same_para / split_para pins from corpus.toml
 """
 
 from __future__ import annotations
@@ -328,3 +330,50 @@ def test_no_swallowed_prose(built, key):
             if tot and mono < 0.3 * tot and sz.most_common(1)[0][0] >= 0.9 * body:
                 bad.append((b["id"], b["kind"], b["page"] + 1, run, (b.get("alt") or "")[:80]))
     assert not bad, "image regions swallowing prose (id, kind, page, run, text):\n" + "\n".join(map(str, bad))
+
+
+SUBCAPTION_RE = r"\((?:[a-h]|[ivx]{1,4})\)\s"
+
+
+def structure_problems(blocks: list[dict], meta: dict) -> list[str]:
+    """Reading-flow defects visible in provenance blocks: captions cut short (their
+    remainder lands in the body), subfigure labels set as body paragraphs, and the
+    paper's same_para / split_para pins from corpus.toml."""
+    import re
+
+    probs = []
+    open_ok = tuple(meta.get("open_captions", []))
+    floats = [(b["page"], b["bbox"]) for b in blocks if b.get("bbox") and b["kind"] != "equation"]
+
+    def near_float(b) -> bool:  # '(a) ...' right under/over a figure, not a numbered example
+        if not b.get("words"):
+            return False
+        pg, x0, y0, x1, y1 = b["words"][0]["r"][0]
+        return any(p == pg and min(x1, f[2]) > max(x0, f[0]) and min(abs(y0 - f[3]), abs(f[1] - y1)) < 25
+                   for p, f in floats)
+
+    for b in blocks:
+        t = (b.get("text") or "").strip()
+        if b["kind"] == "caption" and t and t[-1] not in ".:)!?]" and not t.startswith(open_ok):
+            probs.append(f"caption cut short ({b['id']}): …{t[-70:]!r}")
+        if b["kind"] == "body" and re.match(SUBCAPTION_RE, t) and len(t) < 120 and near_float(b):
+            probs.append(f"subfigure label as body text ({b['id']}): {t!r}")
+    paras = [b.get("text", "") for b in blocks if "text" in b]
+    for a, z in meta.get("same_para", []):
+        if not any(a in p and z in p for p in paras):
+            probs.append(f"expected in one paragraph: {a!r} … {z!r}")
+    for a, z in meta.get("split_para", []):
+        if any(a in p and z in p for p in paras):
+            probs.append(f"expected in different paragraphs: {a!r} / {z!r}")
+    return probs
+
+
+@pytest.mark.corpus
+@pytest.mark.parametrize("key", list(PAPERS))
+def test_structure(built, key):
+    """Captions are whole, subfigure labels stay with their figure, and pinned
+    sentences land in the right paragraphs (see structure_problems)."""
+    epub, prov = _need(built, key)
+    blocks = [b for ch in prov["chapters"] for b in ch["blocks"]]
+    probs = structure_problems(blocks, PAPERS[key])
+    assert not probs, f"{len(probs)} reading-flow problems:\n  " + "\n  ".join(probs[:25])

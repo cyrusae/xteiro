@@ -3,6 +3,7 @@
   xteiro pull                  build/refresh EPUBs for items tagged XTEIRO_TAG
   xteiro serve [--apply]       OPDS + highlight sync server (optionally --pull-every N)
   xteiro build <attachment>    build one attachment's EPUB (debugging)
+  xteiro layout <attachment>   draw the extractor's blocks onto a copy of the PDF (debugging)
   xteiro import-sd <sd_root>   import highlights from an SD card instead of Wi-Fi
   xteiro receipts [document]   inspect clipping, progress and finish receipts
   xteiro config                show the effective configuration
@@ -35,6 +36,12 @@ def main() -> None:
     p.add_argument("attachment_key")
     p.add_argument("--out", type=Path)
 
+    p = sub.add_parser("layout", help="overlay extracted blocks on the PDF (debugging)")
+    p.add_argument("source", help="attachment key, or a path to a PDF")
+    p.add_argument("--pages", help="1-based pages to keep, e.g. 3-5,9 (default: all)")
+    p.add_argument("--png", type=int, default=0, metavar="DPI", help="also write PNGs of --pages")
+    p.add_argument("--out", type=Path, help="output PDF (default: <data dir>/layout/<name>.layout.pdf)")
+
     p = sub.add_parser("import-sd", help="import highlights from a mounted SD card")
     p.add_argument("sd", type=Path)
     p.add_argument("--apply", action="store_true")
@@ -59,6 +66,24 @@ def main() -> None:
         from .build import build
 
         build(a.attachment_key, a.out or config.get().out)
+    if a.cmd == "layout":
+        from .layoutdebug import render
+
+        src = Path(a.source).expanduser()
+        if not src.is_file():
+            hits = sorted((config.get().zotero_storage / a.source).glob("*.pdf"))
+            if not hits:
+                ap.error(f"no PDF for {a.source} under {config.get().zotero_storage}")
+            src = hits[0]
+        pages = None
+        if a.pages:
+            pages = []
+            for part in a.pages.split(","):
+                lo, _, hi = part.partition("-")
+                pages += range(int(lo), int(hi or lo) + 1)
+        out = a.out or config.get().data_dir / "layout" / f"{src.stem}.layout.pdf"
+        for f in render(src, out, pages, a.png):
+            print(f)
     if a.cmd == "import-sd":
         from .clippings import find_provenance, import_clips, load_stores
 

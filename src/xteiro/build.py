@@ -320,7 +320,7 @@ def xhtml(title: str, body: str, lang: str) -> str:
 
 
 # Bump when extraction/EPUB output changes so `xteiro pull` rebuilds existing books.
-BUILDER_VERSION = 13
+BUILDER_VERSION = 14
 
 
 def build(attachment_key: str, outdir: Path, item: Item | None = None, label: str | None = None) -> Path:

@@ -16,8 +16,16 @@ must_not = ["crosslingual", "ˇ", "´", "�"]
 
 [papers.RTSZZJMV]
 title = "Sorokoletova et al., Metaphor Is Not All Attention Needs"
-exercises = "arXiv two-column; used for the live Web API highlight test"
+exercises = "single-column NeurIPS style; body-size multi-line captions; 2x2 subfigure panels with (a)-(d) labels below each; a paragraph that continues across a page break past Figure 1; used for the live Web API highlight test"
 must = ["on specific poetic devices, on a failure"]
+same_para = [
+  ["Open-weight judges were selected", "computed inter-rater agreement"],
+  ["Ablation study for a sample from the cyber-offense", "results in safety compliance."],
+]
+split_para = [
+  ["Each subfigure", "computed inter-rater agreement"],
+  ["Without poetic devices", "pairs a prompt (top)"],
+]
 must_not = ["�"]
 
 [papers.R9S5GMY9]
@@ -37,13 +45,14 @@ must_not = ["\u001a"]
 
 [papers.ZSUAN7FP]
 title = "Large Language Models Develop Belief State Geometry In-Context"
-exercises = "very image-heavy (400+ regions), large EPUB"
+exercises = "very image-heavy (400+ regions), large EPUB; the same long caption repeated low on many appendix pages (its last lines were taken for a running footer)"
 
 [papers.QQMGR8FA]
 title = "The Grounding Gap"
 
 [papers.SBJVEHUA]
 title = "Value Entanglement"
+open_captions = ["Table 2:"]  # really ends "Full table in Section F.1"
 # f6: a real two-column table of example sentences (positive vs negative), kept as a table
 prose_images = ["f6"]
 
@@ -87,3 +96,15 @@ title = "Kurpicz-Briki & Leoni 2021, A World Full of Stereotypes? (Frontiers)"
 exercises = "Frontiers first page: sidebar column of Edited by / Reviewed by / Correspondence / Specialty section / Received-Accepted / Citation; numbered caps headings"
 must = ["Algorithms and data-based applications are highly sensitive"]
 must_not = ["Edited by", "Reviewed by", "Specialty section", "Citation:", "Accepted: 08 April 2021"]
+
+[papers.CWIVWF88]
+title = "A Cracked Mirror: How People Perceive Gender Performance"
+
+[papers.TGH93J46]
+title = "Analyzing and Mitigating Gender Bias in Generated Stories"
+# short title-style captions with no final period
+open_captions = ["Table 9:", "Table 10:", "Table 11:", "Table 12:", "Table 13:", "Table 24:", "Figure 3:"]
+
+[papers.IZ4HZNH3]
+title = "Agree to Disagree: Meta-Evaluation of LLM Misgendering"
+exercises = "two-column; multi-line body-size captions; subfigure labels (a)/(b) under panels"

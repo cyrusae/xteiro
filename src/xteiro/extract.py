@@ -619,6 +619,142 @@ def _diagram_regions(page, lines: list, pieces: list[tuple]) -> list[list]:
     return out
 
 
+SUBCAP_RE = re.compile(r"^\((?:[a-h]|[ivx]{1,4})\)(?:\s|$)")
+
+
+def _strip(chars: list[Char]) -> list[Char]:
+    i, j = 0, len(chars)
+    while i < j and chars[i].c == " ":
+        i += 1
+    while j > i and chars[j - 1].c == " ":
+        j -= 1
+    return chars[i:j]
+
+
+def _grow_block(lines: list[Line], start: int, taken) -> list[int]:
+    """Lines set as one block with `start`: each next line directly below the last
+    (at one line pitch, no paragraph gap), the same size, and within the block's left/right
+    edges. Font size alone can't tell a caption from body text: many styles set
+    captions at body size."""
+    s = lines[start]
+    group, box = [start], list(s.bbox)
+    while True:
+        last = lines[group[-1]]
+        best, best_gap = None, 1e9
+        for k, l in enumerate(lines):
+            if k in taken or k in group or CAPTION_RE.match(l.text):
+                continue
+            # glyph boxes of consecutive lines can overlap (tall ascender/descender
+            # boxes), so judge the gap by baselines: one line pitch, not a paragraph gap
+            gap = l.baseline - last.baseline
+            if (abs(l.size - s.size) <= 0.6 and 0.5 * s.size < gap < 1.5 * s.size and gap < best_gap
+                    and l.bbox[0] >= box[0] - 3 and l.bbox[2] <= box[2] + 3):
+                best, best_gap = k, gap
+        if best is None:
+            return group
+        group.append(best)
+
+
+def _caption_blocks(lines: list[Line]) -> tuple[list[list[int]], dict[int, int]]:
+    """Captions as whole blocks: the 'Figure N:' line and the lines set under it."""
+    caps: list[list[int]] = []
+    cap_of: dict[int, int] = {}
+    for i, l in enumerate(lines):
+        if CAPTION_RE.match(l.text) and i not in cap_of:
+            g = _grow_block(lines, i, cap_of)
+            for k in g:
+                cap_of[k] = len(caps)
+            caps.append(g)
+    return caps, cap_of
+
+
+def _gather_floats(lines: list[Line], regs: list[list], caps, cap_of, body_size: float) -> list[list]:
+    """Make each figure one float: captions are cut out of image regions (they stay
+    text), subfigure labels '(a) ...' join the panel they label, and panels of one
+    figure merge when nothing but their labels lies between them."""
+    for g in caps:
+        cb = _rect_union([lines[k].bbox for k in g])
+        for r in regs:
+            b = r[1]
+            if b[0] < cb[2] and cb[0] < b[2] and b[1] < cb[3] and cb[1] < b[3]:
+                if (cb[1] + cb[3]) / 2 > (b[1] + b[3]) / 2:
+                    b[3] = min(b[3], cb[1] - 1)
+                else:
+                    b[1] = max(b[1], cb[3] + 1)
+    regs = [r for r in regs if r[1][3] - r[1][1] >= 6]
+
+    # subfigure labels just below (or above) a panel
+    taken = set(cap_of)
+    for i, l in enumerate(lines):
+        if i in taken or not SUBCAP_RE.match(l.text) or l.size > body_size + 0.5:
+            continue
+        if any(_inside(l.bbox, r[1]) for r in regs):
+            continue
+        best, best_d = None, 22.0
+        for r in regs:
+            if r[0] == "equation" or min(l.bbox[2], r[1][2]) - max(l.bbox[0], r[1][0]) < 0.3 * (l.bbox[2] - l.bbox[0]):
+                continue
+            d = min(abs(l.bbox[1] - r[1][3]), abs(r[1][1] - l.bbox[3]))
+            if d < best_d:
+                best, best_d = r, d
+        if best is None:
+            continue
+        g = _grow_block(lines, i, taken)
+        taken.update(g)
+        best[1] = list(_rect_union([best[1]] + [lines[k].bbox for k in g]))
+
+    # panels of one figure: merge while the union holds no other text
+    def overlaps(p, q):
+        return p[0] < q[2] and q[0] < p[2] and p[1] < q[3] and q[1] < p[3]
+
+    def contains(outer, inner):
+        return outer[0] - 1 <= inner[0] and outer[1] - 1 <= inner[1] and inner[2] <= outer[2] + 1 and inner[3] <= outer[3] + 1
+
+    cboxes = [_rect_union([lines[k].bbox for k in g]) for g in caps]
+
+    def caption_of(r):
+        """The caption directly below/above a panel: panels with different captions
+        are different figures, however close (one per column, side by side)."""
+        best, best_d = None, 40.0
+        for ci, cb in enumerate(cboxes):
+            if min(r[2], cb[2]) - max(r[0], cb[0]) < 0.3 * min(r[2] - r[0], cb[2] - cb[0]):
+                continue
+            d = min(abs(cb[1] - r[3]), abs(r[1] - cb[3]))
+            if d < best_d:
+                best, best_d = ci, d
+        return best
+
+    merged = True
+    while merged:
+        merged = False
+        figs = [r for r in regs if r[0] == "figure"]
+        pairs = []
+        for x in range(len(figs)):
+            for y in range(x + 1, len(figs)):
+                a, b = figs[x][1], figs[y][1]
+                dx = max(a[0], b[0]) - min(a[2], b[2])
+                dy = max(a[1], b[1]) - min(a[3], b[3])
+                ca, cb = caption_of(a), caption_of(b)
+                if max(dx, dy) < 72 and (ca is None or cb is None or ca == cb):
+                    pairs.append((max(dx, dy), x, y))
+        for _, x, y in sorted(pairs):
+            a, b = figs[x], figs[y]
+            u = list(_rect_union([a[1], b[1]]))
+            inner = [r for r in regs if r is not a and r is not b and overlaps(r[1], u)]
+            if any(not contains(u, r[1]) for r in inner):
+                continue  # would cut through another float
+            parts = [a, b, *inner]
+            if any(_inside(l.bbox, u, slack=0) and not any(_inside(l.bbox, p[1]) for p in parts) for l in lines):
+                continue  # running text or a caption lies between them
+            a[1] = u
+            for r in parts[1:]:
+                a[2] += r[2]
+                regs.remove(r)
+            merged = True
+            break
+    return regs
+
+
 def extract(pdf_path: str) -> Doc:
     doc = pymupdf.open(pdf_path)
 
@@ -707,6 +843,9 @@ def extract(pdf_path: str) -> Doc:
             regs.append(r)
         # framed prose (abstract box, remark, notice) is text, not a figure
         regs = [r for r in regs if r[0] != "figure" or not prose_box(page, r[1], body_size)]
+        caps, cap_of = _caption_blocks(lines)
+        regs = _gather_floats(lines, regs, caps, cap_of, body_size)
+        cap_done: set[int] = set()
         col_x0: dict[str, float] = {}
         col_x1: dict[str, float] = {}
         col_body_bottom: dict[str, float] = {}
@@ -719,11 +858,23 @@ def extract(pdf_path: str) -> Doc:
         emitted_regs: set[int] = set()
         eq: Figure | None = None
 
-        for l in lines:
+        for li, l in enumerate(lines):
             txt = l.text
+            if li in cap_of:
+                # a caption is emitted whole when its first line comes up; its other
+                # lines never become body text or image alt text
+                g = cap_of[li]
+                if g not in cap_done:
+                    cap_done.add(g)
+                    chars: list[Char] = []
+                    for k in caps[g]:
+                        lc = _line_chars(sorted(lines[k].spans, key=lambda s: s["bbox"][0]), pno)
+                        chars = _join(chars, _strip(lc))
+                    pending.append(Para("caption", chars))
+                continue
             if l.bbox[3] < 0.06 * H or l.bbox[1] > 0.94 * H or re.fullmatch(r"\d{1,4}", txt):
                 continue
-            ri = next((i for i, r in enumerate(regs) if _inside(l.bbox, r[1]) and not CAPTION_RE.match(txt)), None)
+            ri = next((i for i, r in enumerate(regs) if _inside(l.bbox, r[1])), None)
             if ri is not None:
                 regs[ri][2].append(txt)
                 regs[ri][1] = list(_rect_union([regs[ri][1], l.bbox]))
@@ -786,12 +937,6 @@ def extract(pdf_path: str) -> Doc:
                 continue
 
             small = l.size < body_size - 0.4
-            if CAPTION_RE.match(txt):
-                pending.append(Para("caption", chars))
-                continue
-            if small and pending and isinstance(pending[-1], Para) and pending[-1].kind == "caption":
-                pending[-1].chars = _join(pending[-1].chars, chars)
-                continue
             if small and l.bbox[1] > 0.5 * H and l.bbox[1] >= col_body_bottom.get(l.col, 0) - 1:
                 starts_note = bool(chars) and ("sup" in chars[0].style or chars[0].c.isdigit())
                 if pending and isinstance(pending[-1], Para) and pending[-1].kind == "footnote" and not starts_note:

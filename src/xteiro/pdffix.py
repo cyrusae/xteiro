@@ -201,7 +201,9 @@ def margin_junk(doc: pymupdf.Document, body_size: float) -> dict[int, list[tuple
                 if not t:
                     continue
                 x0, y0, x1, y1 = l["bbox"]
-                if y1 < 0.13 * H or y0 > 0.87 * H:
+                # last lines of a block that starts in the body (a caption repeated
+                # on every appendix page) aren't furniture; ditto at the top
+                if (y1 < 0.13 * H and b["bbox"][3] < 0.13 * H) or (y0 > 0.87 * H and b["bbox"][1] > 0.87 * H):
                     size = max(s["size"] for s in l["spans"])
                     cands.append((pno, tuple(l["bbox"]), _norm(t), size, round(y0 / 3)))
     text_pages = defaultdict(set)

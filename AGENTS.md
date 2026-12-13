@@ -15,6 +15,7 @@ uv run pytest --corpus                 # real-PDF regression corpus (~7 min); ne
 XTEIRO_SIM_WORK=<dir> uv run pytest --sim   # real CrossNext firmware in the desktop simulator (~2 min)
 tools/sim/build_sim.sh <durable dir>   # one-time simulator build (~6 min; needs SDL2)
 uv run xteiro config | pull | serve | build <attachment_key> | receipts | import-sd
+uv run xteiro layout <attachment_key> --pages 3-5 --png 90   # draw extracted blocks onto the PDF
 ```
 
 Missing corpus PDFs or simulator → those tests skip, they don't fail. Run `--corpus` after any change to `extract.py`, `pdffix.py`, `frontmatter.py` or `build.py`; run `--sim` after changes to offsets, `clippings.py`, `push.py` or the sync endpoints in `server.py`.
@@ -25,7 +26,8 @@ Missing corpus PDFs or simulator → those tests skip, they don't fail. Run `--c
 |---|---|
 | `pdffix.py` | Text-layer repair before layout: TeX math fonts with broken ToUnicode (glyph-name re-derivation, sized/extensible delimiters), running heads/page numbers/watermarks |
 | `frontmatter.py` | Cover sheets, mastheads, first-page metadata, sidebars → title page |
-| `extract.py` | Glyph-geometry text reconstruction; image regions (equations, tables, figures, trees, brace displays, interlinear glosses); `prose_box`/`prose_run` |
+| `extract.py` | Glyph-geometry text reconstruction; image regions (equations, tables, figures, trees, brace displays, interlinear glosses); captions grown as geometric blocks, subfigure panels gathered into one float; `prose_box`/`prose_run` |
+| `layoutdebug.py` | `xteiro layout`: overlay of extracted blocks (kind, reading order, glued pieces) on the PDF |
 | `build.py` | EPUB3 + `cache/<attachment>/provenance.json` (chapter offsets, word → PDF rects); `BUILDER_VERSION`; outline-driven chapters |
 | `cover.py` | Deterministic B/W cover cards |
 | `clippings.py` | Device clip → PDF rects → Zotero annotation; ledger `cache/<attachment>/imported.json` |
@@ -53,7 +55,7 @@ Missing corpus PDFs or simulator → those tests skip, they don't fail. Run `--c
 
 ## Regression corpus
 
-`tests/corpus.toml` lists real PDFs by Zotero attachment key (PDFs are not committed; found under `~/Zotero/storage/<key>/` or `XTEIRO_TEST_CORPUS`). When a PDF exposes a bug: add it with an `exercises` note and `must`/`must_not` strings that pin the fix, then fix it. The user tags candidate papers `xteiro-test` in Zotero; list them via the Zotero backend rather than asking for keys.
+`tests/corpus.toml` lists real PDFs by Zotero attachment key (PDFs are not committed; found under `~/Zotero/storage/<key>/` or `XTEIRO_TEST_CORPUS`). When a PDF exposes a bug: add it with an `exercises` note and `must`/`must_not` strings that pin the fix, then fix it. Reading-flow bugs (text glued across a figure, a caption split into the body) get `same_para`/`split_para` pairs instead: `test_structure` checks those, plus whole captions (allowlist genuinely unpunctuated ones in `open_captions`) and subfigure labels kept with their figure. Look at problems with `xteiro layout` before guessing. The user tags candidate papers `xteiro-test` in Zotero; list them via the Zotero backend rather than asking for keys.
 
 ## Simulator
 

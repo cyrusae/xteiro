@@ -471,3 +471,49 @@ def test_prose_run():
                      "one that holds of an individual iff the event meets the description.") >= 20
     assert prose_run("DP e D ⟨et,e⟩ the ⟨e,t⟩ ⟨vt,et⟩ NP GEN ⟨v,t⟩ dancer") < 5
     assert prose_run("0.98 0.05 -0.01 0.97 0.04 0.02") == 0
+
+
+def _figure_page(tmp_path):
+    """A page with two drawn panels, '(a)'/'(b)' labels under them, a three-line
+    caption set at body size, then a body paragraph."""
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    body = ("Body text that comes after the figure and must stay one paragraph of running prose, "
+            "with nothing from the caption or the panel labels mixed into it at all. ")
+    y = 90
+    for k in range(6):  # some body text above, so the body size is 10pt
+        page.insert_text((108, y), body[:94] + ".", fontsize=10, fontname="Times-Roman")
+        y += 11
+    for x0 in (110, 320):
+        sh = page.new_shape()
+        for k in range(4):
+            sh.draw_rect(pymupdf.Rect(x0 + 10 * k, 180 + 20 * k, x0 + 150 - 10 * k, 300 - 20 * k))
+        sh.finish(color=(0, 0, 0), width=1)
+        sh.commit()
+    page.insert_text((150, 315), "(a) Left panel.", fontsize=9, fontname="Times-Roman")
+    page.insert_text((360, 315), "(b) Right panel.", fontsize=9, fontname="Times-Roman")
+    cap = ["Figure 1: A caption set at the same size as the body text, which runs on for",
+           "several lines, so a size test cannot tell it from the paragraphs around it and",
+           "only its geometry can."]
+    for k, t in enumerate(cap):
+        page.insert_text((108, 335 + 11 * k), t, fontsize=10, fontname="Times-Roman")
+    for k in range(3):
+        page.insert_text((108, 390 + 11 * k), body[k * 30:k * 30 + 95], fontsize=10, fontname="Times-Roman")
+    p = tmp_path / "fig.pdf"
+    doc.save(p)
+    return p
+
+
+def test_caption_and_subfigure_labels_stay_with_figure(tmp_path):
+    from xteiro.extract import Figure, Para, extract
+
+    d = extract(str(_figure_page(tmp_path)))
+    figs = [b for b in d.blocks if isinstance(b, Figure)]
+    caps = [b for b in d.blocks if isinstance(b, Para) and b.kind == "caption"]
+    body = [b.text for b in d.blocks if isinstance(b, Para) and b.kind == "body"]
+    assert len(figs) == 1, figs  # both panels and their labels: one image
+    assert "(a) Left panel." in figs[0].alt and "(b) Right panel." in figs[0].alt
+    assert len(caps) == 1 and caps[0].text.endswith("only its geometry can.")
+    assert not any("Left panel" in t or "several lines" in t for t in body), body
