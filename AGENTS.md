@@ -26,7 +26,7 @@ Missing corpus PDFs or simulator → those tests skip, they don't fail. Run `--c
 |---|---|
 | `pdffix.py` | Text-layer repair before layout: TeX math fonts with broken ToUnicode (glyph-name re-derivation, sized/extensible delimiters), running heads/page numbers/watermarks |
 | `frontmatter.py` | Cover sheets, mastheads, first-page metadata, sidebars → title page |
-| `extract.py` | Glyph-geometry text reconstruction; image regions (equations, tables, figures, trees, brace displays, interlinear glosses); captions grown as geometric blocks, subfigure panels gathered into one float; `prose_box`/`prose_run` |
+| `extract.py` | Glyph-geometry text reconstruction; image regions (equations, tables, figures, trees, brace displays, interlinear glosses); captions grown as geometric blocks, subfigure panels gathered into one float; paragraph breaks from per-document line pitch/parskip, short last lines and first-line vs hanging indents (`_para_break`); `prose_box`/`prose_run` |
 | `layoutdebug.py` | `xteiro layout`: overlay of extracted blocks (kind, reading order, glued pieces) on the PDF |
 | `build.py` | EPUB3 + `cache/<attachment>/provenance.json` (chapter offsets, word → PDF rects); `BUILDER_VERSION`; outline-driven chapters |
 | `cover.py` | Deterministic B/W cover cards |

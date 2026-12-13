@@ -21,10 +21,20 @@ must = ["on specific poetic devices, on a failure"]
 same_para = [
   ["Open-weight judges were selected", "computed inter-rater agreement"],
   ["Ablation study for a sample from the cyber-offense", "results in safety compliance."],
+  ["Amanda Askell, Yuntao Bai", "laboratory for alignment"],
+  ["Yung-Sung Chuang, Linlu Qiu", "Lookback lens"],
 ]
 split_para = [
   ["Each subfigure", "computed inter-rater agreement"],
   ["Without poetic devices", "pairs a prompt (top)"],
+  # paragraphs separated only by ~6pt of space, no indent
+  ["enabling controlled comparison", "The calibration dataset contains"],
+  ["main dataset for mechanistic analysis", "The main dataset consists of 2397"],
+  # list item, then a paragraph at the top of the next page
+  ["maritime, commercial, institutional", "While this taxonomy is not exhaustive"],
+  # reference entries (hanging indent)
+  ["Amanda Askell, Yuntao Bai", "Dzmitry Bahdanau"],
+  ["Lookback lens", "Kevin Clark, Urvashi Khandelwal"],
 ]
 must_not = ["�"]
 

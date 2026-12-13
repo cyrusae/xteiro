@@ -267,6 +267,14 @@ def _page_lines(page, body_size: float, fixer=None) -> list[Line]:
             x0, y0, x1, y1 = l["bbox"]
             col = "full" if (x1 - x0) > 0.6 * W else ("0" if (x0 + x1) / 2 < W / 2 else "1")
             lines.append(Line(spans, list(l["bbox"]), main["origin"][1], main["size"], (bi, li), col))
+    # Columns are a property of the page, not of a line: on a one-column page a
+    # short last line or an indented list line is still in the one column.
+    mid = W / 2
+    left = sum(1 for l in lines if l.bbox[2] < mid + 2)
+    right = sum(1 for l in lines if l.bbox[0] > mid - 2)
+    if not (left >= 5 and right >= 5 and min(left, right) > 0.2 * len(lines)):
+        for l in lines:
+            l.col = "full"
 
     def same_col(a: Line, b: Line) -> bool:
         return a.col == b.col or "full" in (a.col, b.col)
@@ -755,6 +763,65 @@ def _gather_floats(lines: list[Line], regs: list[list], caps, cap_of, body_size:
     return regs
 
 
+SENT_END_RE = re.compile(r"[.!?:][\"”’)\]]*$")
+
+
+def _para_break(st: dict, rel: float, txt: str, body_size: float, dy: float | None, para_gap: float) -> bool:
+    """Does a body line start a new paragraph? `st` describes the paragraph so far:
+    its first and continuation lines' x offsets from the column edge, whether its
+    last line stopped short of the right margin, and that line's text. `dy` is the
+    baseline step from the previous line (None across a column, page or float)."""
+    head = txt[:1]
+    if (st["short"] and (SENT_END_RE.search(st["end"]) or st["cont"] is None)
+            and (head.isupper() or head.isdigit() or head in "“\"‘'([•–—")):
+        # last line ended a sentence before the margin (or a lone short line, like
+        # an unstyled 'REFERENCES'): paragraph over
+        return True
+    if dy is not None and dy > para_gap:
+        return True
+    first, cont = st["first"], st["cont"]
+    if cont is None:
+        # one line so far: an indented line under a full one is a hanging indent
+        return rel > first + 6 and st["short"]
+    if cont > first + 3:  # hanging indent (reference entries, list items)
+        return rel < cont - 3
+    return rel > cont + 6  # first-line indent
+
+
+def _line_pitch(doc, body_size: float) -> tuple[float, float]:
+    """(line pitch, paragraph-break threshold) of the body text, from baseline
+    steps between consecutive body-size lines. Styles that separate paragraphs
+    with a little vertical space (NeurIPS, many preprints) show a second mode a
+    few points above the line pitch; the threshold sits between the two."""
+    steps: dict[float, int] = {}
+    for page in doc:
+        for b in page.get_text("dict")["blocks"]:
+            prev = None
+            for l in b.get("lines", []):
+                sp = [s for s in l["spans"] if s["text"].strip()]
+                if not sp:
+                    continue
+                main = max(sp, key=lambda s: len(s["text"]))
+                if abs(main["size"] - body_size) > 0.6 or abs(l["dir"][1]) > 0.1:
+                    prev = None
+                    continue
+                y = main["origin"][1]
+                if prev is not None and 0.8 * body_size < y - prev < 2.4 * body_size:
+                    k = round((y - prev) * 2) / 2
+                    steps[k] = steps.get(k, 0) + 1
+                prev = y
+    if not steps:
+        return 1.2 * body_size, 1.8 * body_size
+    pitch = max(steps, key=steps.get)
+    # a parskip mode: a clear peak at least 2.5pt above the pitch
+    above = {k: n for k, n in steps.items() if k >= pitch + 2.5}
+    if above:
+        k = max(above, key=above.get)
+        if above[k] >= max(5, 0.04 * steps[pitch]):
+            return pitch, (pitch + k) / 2
+    return pitch, pitch + 0.6 * body_size
+
+
 def extract(pdf_path: str) -> Doc:
     doc = pymupdf.open(pdf_path)
 
@@ -772,6 +839,8 @@ def extract(pdf_path: str) -> Doc:
     for page in doc:
         for line in page.get_text("text").splitlines():
             _DOC_COMPOUNDS.update(m.lower() for m in re.findall(r"[A-Za-z]+-[A-Za-z]+(?=\W)", line))
+
+    _, para_gap = _line_pitch(doc, body_size)
 
     from .pdffix import FontFixer, margin_junk
 
@@ -855,6 +924,28 @@ def extract(pdf_path: str) -> Doc:
                 col_x1[l.col] = max(col_x1.get(l.col, 0), l.bbox[2])
                 if l.bbox[3] < 0.94 * H:
                     col_body_bottom[l.col] = max(col_body_bottom.get(l.col, 0), l.bbox[3])
+        any_x0: dict[str, float] = {}
+        any_x1: dict[str, float] = {}
+        for l in lines:  # a column set entirely in a smaller size (reference list)
+            if 0.06 * H < l.bbox[1] < 0.94 * H:
+                any_x0[l.col] = min(any_x0.get(l.col, 1e9), l.bbox[0])
+                any_x1[l.col] = max(any_x1.get(l.col, 0), l.bbox[2])
+        for c in any_x0:
+            col_x0.setdefault(c, any_x0[c])
+            col_x1.setdefault(c, any_x1[c])
+        # justified columns: most full-width body lines end at the right edge, so
+        # a line that stops short ends its paragraph (not so in ragged-right text)
+        justified: dict[str, bool] = {}
+        for c in col_x1:
+            ws = [l for l in lines if l.col == c and l.size >= 0.7 * body_size
+                  and l.bbox[2] - l.bbox[0] > 0.5 * (col_x1[c] - col_x0[c])]
+            justified[c] = len(ws) >= 4 and sum(l.bbox[2] >= col_x1[c] - 2 for l in ws) > 0.5 * len(ws)
+        float_boxes = [r[1] for r in regs] + [_rect_union([lines[k].bbox for k in g]) for g in caps]
+
+        def float_between(a: Line, b: Line) -> bool:
+            return any(a.bbox[3] - 2 <= f[1] and f[3] <= b.bbox[1] + 2
+                       and min(a.bbox[2], f[2]) > max(a.bbox[0], f[0]) for f in float_boxes)
+
         emitted_regs: set[int] = set()
         eq: Figure | None = None
 
@@ -887,8 +978,6 @@ def extract(pdf_path: str) -> Doc:
             boldf, mathf = l.stats()
             cx0, cx1 = col_x0.get(l.col, l.bbox[0]), col_x1.get(l.col, l.bbox[2])
             same_flow = last_line is not None and last_page == pno and last_line.col == l.col
-            ref_x0 = last_line.bbox[0] if same_flow else cx0
-            indent = l.bbox[0] > ref_x0 + 6
             centered = l.bbox[0] > cx0 + 12 and l.bbox[2] < cx1 - 12
             is_eq = (EQNUM_RE.search(txt) and mathf > 0.12) or (centered and mathf > 0.3)
             if is_eq:
@@ -946,17 +1035,23 @@ def extract(pdf_path: str) -> Doc:
                 continue
 
             # Body text.
-            new_para = (
-                cur is None
-                or cur.kind != "body"
-                or indent
-                or (same_flow and l.bbox[1] - last_line.bbox[3] > 0.8 * body_size)
-            )
+            rel = l.bbox[0] - cx0
+            short = justified.get(l.col, False) and l.bbox[2] < cx1 - body_size
+            if cur is None or cur.kind != "body" or "_x" not in cur.__dict__:
+                new_para = True
+            else:
+                dy = l.baseline - last_line.baseline if same_flow and not float_between(last_line, l) else None
+                new_para = _para_break(cur.__dict__["_x"], rel, txt, body_size, dy, para_gap)
             if new_para:
                 flush()
                 cur = Para("body", chars)
+                cur.__dict__["_x"] = {"first": rel, "cont": None, "short": short, "end": txt}
             else:
                 cur.chars = _join(cur.chars, chars)
+                st = cur.__dict__["_x"]
+                if st["cont"] is None:
+                    st["cont"] = rel
+                st["short"], st["end"] = short, txt
             last_line, last_page = l, pno
 
         # Finalise region figures emitted on this page.
