@@ -52,6 +52,7 @@ WantedBy=multi-user.target
 
 - OPDS: `http://<homelab>:8722/opds`, Basic auth with `XTEIRO_SYNC_USER` / `XTEIRO_SYNC_PASSWORD`.
 - CrossPoint Sync: `http://<homelab>:8722`, same credentials, server type **Other**, match **Binary**, **Sync Clippings** on.
+- BookOrbit (CrossNext 2.1.0+, for progress sync on sleep/wake): server `http://<homelab>:8722` (type the `http://`; a bare host becomes `https://`), same credentials, then **Authenticate** and turn on **Sync on sleep** / **Sync on wake**. Progress only; highlights still go through CrossPoint Sync. Don't use its Catalog row: xteiro has no BookOrbit catalogue API.
 - If the device reaches the server under a different name than it calls itself (reverse proxy, port mapping), set `XTEIRO_PUBLIC_URL` so OPDS download links are correct.
 
 ## Security

@@ -73,6 +73,23 @@ def test_kosync_progress_roundtrip(srv):
     assert calls["finished"] == []
 
 
+def test_bookorbit_prefix_speaks_kosync(srv):
+    """CrossNext's BookOrbit sync (on sleep/wake) uses KOSync under /api/v1/koreader
+    and needs an empty object, not 204, for a book with no progress yet."""
+    base, calls = srv
+    orbit = f"{base}/api/v1/koreader"
+    assert req(f"{orbit}/users/auth")[0] == 200
+    st, raw, _ = req(f"{orbit}/syncs/progress/{DOC}?position_kinds=locator,percentage")
+    assert st == 200 and j(raw) == {}
+    assert req(f"{orbit}/syncs/progress", "PUT", {"document": DOC, "progress": "/body/p[5]", "percentage": 0.25,
+                                                  "device": "x4", "device_id": "x4-ab"})[0] == 200
+    st, raw, _ = req(f"{orbit}/syncs/progress/{DOC}")
+    got = j(raw)
+    assert st == 200 and got["document"] == DOC and got["progress"] == "/body/p[5]" and got["percentage"] == 0.25
+    assert req(f"{base}/syncs/progress/{DOC}")[0] == 200  # same store as CrossPoint Sync
+    assert req(f"{base}/api/v1/server-identity")[0] == 404  # legacy server: still syncs
+
+
 def test_finish_detected_at_100_percent(srv):
     base, calls = srv
     req(f"{base}/syncs/progress", "PUT", {"document": DOC, "percentage": 1})

@@ -34,6 +34,7 @@ from .storage import exclusive
 from .zotero import Zotero
 from .clippings import Clip, forget_device_clip, import_clips, ledger_lock, provenance_for_doc
 
+ORBIT_PREFIX = "/api/v1/koreader"
 LOCK = threading.Lock()
 WORK_AVAILABLE = threading.Event()
 SCHEMA = """
@@ -237,8 +238,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
-    def do_GET(self):
+    def _url(self):
+        """Parsed request path. CrossNext's BookOrbit client (sync on sleep/wake)
+        speaks KOSync under /api/v1/koreader; serve it from the same routes."""
         url = urlparse(self.path)
+        self.orbit = url.path.startswith(ORBIT_PREFIX + "/")
+        return url._replace(path=url.path[len(ORBIT_PREFIX):]) if self.orbit else url
+
+    def do_GET(self):
+        url = self._url()
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if url.path in ("/healthcheck", "/healthstatus"):
             return self.reply(200, {"state": "OK"})
@@ -255,7 +263,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with LOCK:
                 row = db().execute("select body from progress where user=? and document=?", (u, m[1])).fetchone()
-            return self.reply(200, json.loads(row[0])) if row else self.reply(204)
+            if row:
+                return self.reply(200, json.loads(row[0]))
+            # no progress yet: CrossPoint Sync takes 204; BookOrbit only accepts the
+            # reference server's empty object (it treats 204 as an error and gives up)
+            return self.reply(200, {}) if self.orbit else self.reply(204)
         if m := re.fullmatch(r"/api/v1/clippings/([^/]+)", url.path):
             if not (u := self.kosync_user()):
                 return
@@ -278,13 +290,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"message": "not found"})
 
     def do_POST(self):
-        if urlparse(self.path).path == "/users/create":
+        if self._url().path == "/users/create":
             # registration is fixed by config; acknowledge so the device's "Register" doesn't error
             return self.reply(201, {"username": self.body().get("username", "")})
         self.reply(404, {"message": "not found"})
 
     def do_PUT(self):
-        url = urlparse(self.path)
+        url = self._url()
         if url.path == "/syncs/progress":
             if not (u := self.kosync_user()):
                 return

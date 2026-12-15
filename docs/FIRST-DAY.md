@@ -23,6 +23,8 @@ Set `XTEIRO_SYNC_USER` / `XTEIRO_SYNC_PASSWORD` in `.env` first if you want auth
 1. **Settings → Connectivity → Wi-Fi**: join your network.
 2. **Settings → Connectivity → OPDS Servers**: add `http://<laptop-ip>:8722/opds` (+ user/password).
 3. **Settings → Connectivity → CrossPoint Sync**: server `http://<laptop-ip>:8722`, type **Other**, match **Binary**, **Sync Clippings** on, same user/password.
+   Use `http://`, not `https://`: the server speaks plain HTTP, and an `https://` URL fills its log with unreadable `400` lines (TLS handshakes).
+3a. Optional, **Settings → Connectivity → BookOrbit**: same server (type the `http://` here; BookOrbit turns a bare host into `https://`) and credentials, **Authenticate**, then **Sync on sleep** / **Sync on wake** for automatic progress sync (not highlights).
 4. **Settings → System → Home Menu → Show / Hide Menu Items**: hide a row (e.g. Reading Stats or Games), then show **Plugins**. Home holds at most seven rows and all seven are filled by default, so the OPDS entry stays hidden until a slot is free. The row is labelled **OPDS Browser** when plugins are off and **Plugins** when they're on; with plugins on, your OPDS server is the first row inside it.
 
 ## 3. Checks
