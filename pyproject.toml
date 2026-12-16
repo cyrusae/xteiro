@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fonttools>=4.68.0",
     "httpx>=0.28.1",
+    "opentelemetry-api>=1.46",
     "pillow>=13.0.0",
     "pymupdf>=2.1",
 ]
@@ -17,12 +18,22 @@ dependencies = [
 [project.scripts]
 xteiro = "xteiro.cli:main"
 
+[project.optional-dependencies]
+# What the container needs to export telemetry. Without it the opentelemetry-api calls are no-ops.
+otel = [
+    "opentelemetry-distro>=0.67b0",
+    "opentelemetry-exporter-otlp-proto-http>=1.46",
+    "opentelemetry-instrumentation-httpx>=0.67b0",
+    "opentelemetry-instrumentation-threading>=0.67b0",
+]
+
 [build-system]
 requires = ["uv_build>=0.12.24,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "opentelemetry-sdk>=1.46",
     "pytest>=9.2.0",
 ]
 [tool.pytest.ini_options]
