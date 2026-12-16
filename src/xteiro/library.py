@@ -17,7 +17,7 @@ import traceback
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config
+from . import config, telemetry
 from .build import BUILDER_VERSION, build
 from .zotero import Zotero
 from .storage import exclusive
@@ -173,6 +173,7 @@ def _pull(prune, force, log):
     summary = {"built": [], "unchanged": [], "skipped": [], "failed": [], "removed": []}
 
     items = selected_items(z, cfg, log)
+    telemetry.set_attributes(xteiro__pull__selected=len(items))
     colnames = {c["key"]: c["name"] for c in z.collections()}
     for it in items:
         key = it["key"]
@@ -196,8 +197,11 @@ def _pull(prune, force, log):
                 summary["unchanged"].append(key)
                 continue
             log(f"  build {key} {title[:60]!r}")
-            item = z.load(att["key"])
-            epub = build(att["key"], lib, item=item, label=cols[-1] if cols else None)
+            with telemetry.span("xteiro.build", {"zotero.item": key, "zotero.attachment": att["key"],
+                                                 "xteiro.builder_version": BUILDER_VERSION},
+                                seconds=telemetry.BUILD_SECONDS):
+                item = z.load(att["key"])
+                epub = build(att["key"], lib, item=item, label=cols[-1] if cols else None)
             if prev.get("epub") and prev["epub"] != epub.name:
                 (lib / prev["epub"]).unlink(missing_ok=True)
             fields = {

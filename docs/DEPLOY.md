@@ -65,6 +65,49 @@ Stop the source server and any active pulls before copying the data directory. P
 
 Archived provenance records the absolute PDF path. To keep an existing reader copy usable, make the same PDF bytes available at that path inside the destination runtime, for example through a read-only bind mount. If the paths must change, run `docker compose run --rm xteiro pull --force` and download the rebuilt EPUBs. A normal pull can skip an existing EPUB when its stored metadata is current. A forced rebuild creates provenance for the new build. Old reader copies still need their matching archived provenance and PDF.
 
+## Kubernetes and telemetry
+
+The image is ready for a cluster with an OpenTelemetry collector. It starts under `opentelemetry-instrument`, so traces and metrics go to OTLP and logs go to stdout as JSON (`level`, `msg`, `trace_id`, `span_id`). Without a collector, turn the exporters off as `compose.yaml` does.
+
+### Environment the manifest sets
+
+| Variable | Value |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | the collector's OTLP/HTTP address, e.g. `http://alloy.monitoring.svc.cluster.local:4318` |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` |
+| `OTEL_RESOURCE_ATTRIBUTES` | `deployment.environment.name=prod` (or `dev`) |
+| `OTEL_SERVICE_NAME` | `xteiro` (already the image default) |
+| `XTEIRO_PUBLIC_URL` | the address the device uses, so OPDS links are right |
+| Zotero and device credentials | from a Secret: `ZOTERO_API_KEY`, `ZOTERO_USER_ID`, `XTEIRO_SYNC_USER`, `XTEIRO_SYNC_PASSWORD` (and `MISTRAL_KEY` if used). Leaving the sync user unset accepts any login. |
+
+### What it emits
+
+- **Request spans** for every device and OPDS request except `/healthcheck`, named by route (`GET /syncs/progress/{document}`), with status code and whether the call came through BookOrbit's `/api/v1/koreader` prefix. A `traceparent` header from a reverse proxy is continued. The stdlib server has no auto-instrumentation, so these come from `telemetry.request()`.
+- **Work spans:** `xteiro.pull` (its own trace, linked to the request when started from Refresh; counts per result), `xteiro.build` per book, `xteiro.receipt` per sync receipt the worker applies (kind, attempt, outcome), `xteiro.clippings.import`, and an `xteiro.source_pdf` event saying where a build's PDF was found (recorded path, Zotero storage, download cache, Web API) and whether its fingerprint matched.
+- **Zero-code spans** for outgoing Zotero Web API and Mistral calls (httpx).
+- **Metrics** (names as Prometheus shows them with its default OTLP translation; `job="xteiro"`):
+  - `http_server_request_duration_seconds` by method, route, status
+  - `xteiro_pull_duration_seconds` by trigger and outcome; `xteiro_pull_items_total` by result
+  - `xteiro_build_duration_seconds` by outcome
+  - `xteiro_receipts_processed_total` by kind and outcome; `xteiro_receipts` by state (pending, retrying, held, applied)
+  - `xteiro_clippings_received_total` by kind; `xteiro_annotations_written_total` by mode
+  - `xteiro_pull_last_success_seconds` (Unix time) and `xteiro_library_books`
+
+No metric carries a document hash or item key; those go on spans.
+
+### Alerts worth having
+
+- **Pulls stopped:** `time() - xteiro_pull_last_success_seconds > 3600` with `--pull-every 15` (about four missed pulls). It has no series until the first successful pull after a restart.
+- **Sync writes stuck:** `xteiro_receipts{state="retrying"} > 0` for an hour.
+
+### Manifest notes
+
+- One replica and the `Recreate` strategy: state is SQLite plus files under `/data`, and locks are per process.
+- A ReadWriteOnce volume for `/data`, with `fsGroup: 1000` so the uid-1000 user can write it. It holds the provenance archive, so give it replicas and backups.
+- Liveness and readiness probes on `GET /healthcheck` port 8722. Kubernetes ignores the Dockerfile `HEALTHCHECK`.
+- Memory: at least 1 GiB limit (a 300-page build peaks around 650 MB).
+- Stop the laptop server before the cluster one starts in `--apply` mode, so only one of them writes to Zotero.
+
 ## Verified (2026-11-24, Docker 29.8 on macOS)
 
 - `docker build` succeeds; image runs as uid 1000 with data in `/data`.

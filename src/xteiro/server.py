@@ -29,7 +29,7 @@ from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import config, library, push
+from . import config, library, push, telemetry
 from .storage import exclusive
 from .zotero import Zotero
 from .clippings import Clip, forget_device_clip, import_clips, ledger_lock, provenance_for_doc
@@ -77,8 +77,17 @@ def next_revision(con) -> int:
                               do update set v=cast(v as integer)+1 returning v""").fetchone()[0])
 
 
-def log(msg: str) -> None:
-    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+def log(msg: str, level: str = "info") -> None:
+    """Text by default; JSON with trace/span IDs when XTEIRO_LOG_FORMAT=json (the container)."""
+    telemetry.emit(msg, level)
+
+
+def _receipt_kind(con, revision) -> str:
+    """progress / finish / clip / delete, for span and metric labels."""
+    if row := con.execute("select kind from reading_jobs where revision=?", (revision,)).fetchone():
+        return row[0]
+    row = con.execute("select deleted from clippings where revision=?", (revision,)).fetchone()
+    return "superseded" if row is None else "delete" if row[0] else "clip"
 
 
 def _clip(item):
@@ -131,18 +140,28 @@ def process_receipts():
         revisions = con.execute("select revision,attempts from receipts where state='pending' and retry_at<=? "
                                 "order by revision", (int(time.time()),)).fetchall()
         for revision, attempts in revisions:
-            try:
-                _apply_receipt(con, revision)
-            except Exception as exc:
-                delay = min(3600, 30 * 2 ** min(attempts, 7))
-                with con:
-                    con.execute("update receipts set error=?, attempts=attempts+1, retry_at=? where revision=?",
-                                (str(exc)[:512], int(time.time()) + delay, revision))
-                log(f"pending sync receipt {revision}: {exc}")
-            else:
-                with con:
-                    con.execute("update receipts set state='applied', attempts=attempts+1, retry_at=0, error=null "
-                                "where revision=?", (revision,))
+            kind = _receipt_kind(con, revision)
+            with telemetry.span("xteiro.receipt", {"xteiro.receipt.revision": revision,
+                                                   "xteiro.receipt.kind": kind,
+                                                   "xteiro.receipt.attempt": attempts + 1}, root=True) as span:
+                try:
+                    _apply_receipt(con, revision)
+                except Exception as exc:
+                    delay = min(3600, 30 * 2 ** min(attempts, 7))
+                    with con:
+                        con.execute("update receipts set error=?, attempts=attempts+1, retry_at=? where revision=?",
+                                    (str(exc)[:512], int(time.time()) + delay, revision))
+                    span.record_exception(exc)
+                    span.set_status(telemetry.Status(telemetry.StatusCode.ERROR, str(exc)[:200]))
+                    span.set_attribute("xteiro.receipt.outcome", "retry")
+                    telemetry.RECEIPTS.add(1, {"kind": kind, "outcome": "retry"})
+                    log(f"pending sync receipt {revision}: {exc}", "warning")
+                else:
+                    with con:
+                        con.execute("update receipts set state='applied', attempts=attempts+1, retry_at=0, "
+                                    "error=null where revision=?", (revision,))
+                    span.set_attribute("xteiro.receipt.outcome", "applied")
+                    telemetry.RECEIPTS.add(1, {"kind": kind, "outcome": "applied"})
 
 
 def receipt_worker():
@@ -151,7 +170,7 @@ def receipt_worker():
         try:
             process_receipts()
         except Exception as exc:
-            log(f"receipt worker: {exc}")
+            log(f"receipt worker: {exc}", "error")
         WORK_AVAILABLE.wait(timeout=30)
 
 
@@ -181,6 +200,34 @@ class Handler(BaseHTTPRequestHandler):
     apply = False
 
     # ------------------------------------------------------------------ helpers
+    _otel = None  # the current request's telemetry record (status code)
+
+    def send_response(self, code, message=None):
+        if self._otel is not None:
+            self._otel.status = code
+        super().send_response(code, message)
+
+    def _traced(self, handler) -> None:
+        """Run one request inside a server span (stdlib http.server has no OTel
+        auto-instrumentation)."""
+        with telemetry.request(self.command, self.path, self.headers) as self._otel:
+            try:
+                handler()
+            finally:
+                self._otel = None
+
+    def do_GET(self):
+        self._traced(self._get)
+
+    def do_HEAD(self):
+        self._traced(self._get)
+
+    def do_POST(self):
+        self._traced(self._post)
+
+    def do_PUT(self):
+        self._traced(self._put)
+
     def log_message(self, fmt, *args):
         log(f"{self.address_string()} {fmt % args}")
 
@@ -235,9 +282,6 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     # ------------------------------------------------------------------ routes
-    def do_HEAD(self):
-        self.do_GET()
-
     def _url(self):
         """Parsed request path. CrossNext's BookOrbit client (sync on sleep/wake)
         speaks KOSync under /api/v1/koreader; serve it from the same routes."""
@@ -245,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
         self.orbit = url.path.startswith(ORBIT_PREFIX + "/")
         return url._replace(path=url.path[len(ORBIT_PREFIX):]) if self.orbit else url
 
-    def do_GET(self):
+    def _get(self):
         url = self._url()
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         if url.path in ("/healthcheck", "/healthstatus"):
@@ -289,13 +333,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "more": more, "items": items})
         self.reply(404, {"message": "not found"})
 
-    def do_POST(self):
+    def _post(self):
         if self._url().path == "/users/create":
             # registration is fixed by config; acknowledge so the device's "Register" doesn't error
             return self.reply(201, {"username": self.body().get("username", "")})
         self.reply(404, {"message": "not found"})
 
-    def do_PUT(self):
+    def _put(self):
         url = self._url()
         if url.path == "/syncs/progress":
             if not (u := self.kosync_user()):
@@ -371,6 +415,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif "start_offset" in it:
                     new.append(_clip(keep))
         STATUS["last_sync"] = time.time()
+        telemetry.CLIPPINGS.add(len(new), {"kind": "highlight"})
+        telemetry.CLIPPINGS.add(len(gone), {"kind": "deletion"})
+        telemetry.set_attributes(xteiro__clippings__items=len(items), xteiro__clippings__new=len(new),
+                                 xteiro__clippings__deleted=len(gone))
         if self.apply:
             WORK_AVAILABLE.set()
             return self.reply(200, {"accepted": len(items)})
@@ -620,20 +668,31 @@ class Handler(BaseHTTPRequestHandler):
             "Last-Modified": formatdate(path.stat().st_mtime, usegmt=True)})
 
 
-def run_pull() -> bool:
-    """Pull the tag/collection now; False if a pull is already running here."""
+def run_pull(trigger: str = "timer") -> bool:
+    """Pull the tag/collection now; False if a pull is already running here.
+    trigger (timer / refresh) labels the span and duration metric."""
     if not PULLING.acquire(blocking=False):
         return False
     STATUS["pulling"] = True
-    try:
-        STATUS["last_pull_summary"] = library.pull(log=log)
-        STATUS["last_pull"], STATUS["last_pull_error"] = time.time(), None
-    except Exception as e:  # Zotero unreachable etc.: try again next round
-        STATUS["last_pull_error"] = str(e)
-        log(f"pull failed: {e}")
-    finally:
-        STATUS["pulling"] = False
-        PULLING.release()
+    start, outcome = time.perf_counter(), "ok"
+    # A new trace per pull, linked to the request that asked for it if any.
+    with telemetry.span("xteiro.pull", {"xteiro.pull.trigger": trigger}, root=True) as span:
+        try:
+            summary = STATUS["last_pull_summary"] = library.pull(log=log)
+            STATUS["last_pull"], STATUS["last_pull_error"] = time.time(), None
+            for result, keys in (summary or {}).items():
+                span.set_attribute(f"xteiro.pull.{result}", len(keys))
+                telemetry.PULL_ITEMS.add(len(keys), {"result": result})
+        except Exception as e:  # Zotero unreachable etc.: try again next round
+            outcome = "error"
+            STATUS["last_pull_error"] = str(e)
+            span.record_exception(e)
+            span.set_status(telemetry.Status(telemetry.StatusCode.ERROR, str(e)[:200]))
+            log(f"pull failed: {e}", "error")
+        finally:
+            STATUS["pulling"] = False
+            PULLING.release()
+            telemetry.PULL_SECONDS.record(time.perf_counter() - start, {"trigger": trigger, "outcome": outcome})
     return True
 
 
@@ -641,7 +700,7 @@ def start_pull() -> bool:
     """Kick off a pull in the background; False if one is already running."""
     if PULLING.locked():
         return False
-    threading.Thread(target=run_pull, daemon=True).start()
+    threading.Thread(target=telemetry.carry(run_pull), args=("refresh",), daemon=True).start()
     return True
 
 
@@ -651,12 +710,32 @@ def puller(every_min: float) -> None:
         time.sleep(every_min * 60)
 
 
+def _receipt_counts() -> dict:
+    with closing(db()) as con:
+        counts = {state: n for state, n in con.execute("select state, count(*) from receipts group by state")}
+        counts["retrying"] = con.execute(
+            "select count(*) from receipts where state='pending' and attempts>0").fetchone()[0]
+    return {k: counts.get(k, 0) for k in ("pending", "retrying", "held", "applied")}
+
+
+def register_gauges() -> None:
+    """Gauges read at each metric export (every 60 s by default). The pull timestamp
+    is the liveness signal: alert when it is much older than --pull-every."""
+    telemetry.gauge("xteiro.pull.last_success", lambda: STATUS["last_pull"], unit="s",
+                    description="Unix time of the last successful pull")
+    telemetry.gauge("xteiro.library.books", lambda: len(library.load_state()), unit="{book}",
+                    description="Books in the catalog")
+    telemetry.gauge("xteiro.receipts", _receipt_counts, unit="{receipt}",
+                    description="Sync receipts by state; retrying = pending after a failed attempt")
+
+
 def serve(host: str, port: int, apply: bool, pull_every: float | None) -> None:
     cfg = config.get()
     if cfg.sync_user and not cfg.sync_password:
         raise SystemExit("XTEIRO_SYNC_USER set without XTEIRO_SYNC_PASSWORD")
     httpd = ThreadingHTTPServer((host, port), Handler)
     Handler.apply = apply
+    register_gauges()
     if apply:
         threading.Thread(target=receipt_worker, daemon=True).start()
     if pull_every:

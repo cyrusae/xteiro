@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 import pymupdf
 
-from . import config
+from . import config, telemetry
 
 
 @dataclass
@@ -285,14 +285,21 @@ def source_pdf(prov: dict, z: Zotero) -> bytes:
     att = prov["zotero_attachment"]
     recorded = Path(prov["pdf"])
     first = None
-    for p in dict.fromkeys((recorded, cfg.zotero_storage / att / recorded.name, cfg.pdfs / f"{att}.pdf")):
+    candidates = {}  # path -> where it came from (first label wins when paths coincide)
+    for label, p in (("recorded", recorded), ("zotero_storage", cfg.zotero_storage / att / recorded.name),
+                     ("download_cache", cfg.pdfs / f"{att}.pdf")):
+        candidates.setdefault(p, label)
+    for p, label in candidates.items():
         if p.is_file():
             data = p.read_bytes()
             if not expected or hashlib.md5(data).hexdigest() == expected:
+                telemetry.event("xteiro.source_pdf", source=label, fingerprint="match" if expected else "unchecked")
                 return data
-            first = first if first is not None else data
+            first = first if first is not None else (label, data)
     if first is not None:
-        return first
+        telemetry.event("xteiro.source_pdf", source=first[0], fingerprint="mismatch")
+        return first[1]
+    telemetry.event("xteiro.source_pdf", source="web_api")
     return z.fetch_pdf(z.get(f"items/{att}")["data"]).read_bytes()
 
 

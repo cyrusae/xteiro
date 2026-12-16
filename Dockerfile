@@ -10,9 +10,15 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra otel --no-install-project
 COPY src ./src
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --extra otel
+
+# Telemetry: started under opentelemetry-instrument (SDK + httpx/threading spans).
+# Traces and metrics go to OTEL_EXPORTER_OTLP_ENDPOINT (set by the cluster's otel
+# component). Logs stay on stdout as JSON for the log collector, not OTLP.
+# compose.yaml turns the exporters off for runs with no collector.
+ENV OTEL_SERVICE_NAME=xteiro OTEL_LOGS_EXPORTER=none XTEIRO_LOG_FORMAT=json
 
 RUN useradd --create-home --uid 1000 xteiro && mkdir -p /data && chown xteiro /data
 USER xteiro
@@ -20,5 +26,5 @@ VOLUME /data
 EXPOSE 8722
 HEALTHCHECK --interval=60s --timeout=5s CMD python -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8722/healthcheck')"
 
-ENTRYPOINT ["xteiro"]
+ENTRYPOINT ["opentelemetry-instrument", "xteiro"]
 CMD ["serve", "--apply", "--pull-every", "15"]

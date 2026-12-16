@@ -36,6 +36,7 @@ Missing corpus PDFs or simulator → those tests skip, they don't fail. Run `--c
 | `library.py` | Tag/collection selection, catalog (`cache/library.json`), finish + progress |
 | `zotero.py` | Local desktop API (read) or Web API (read/write) backend |
 | `storage.py` | Cross-process locks |
+| `telemetry.py` | OpenTelemetry: request spans for the stdlib server, pull/build/receipt spans, metrics, JSON logs. API-only dependency; no-ops without the SDK |
 | `ocr.py` | Mistral OCR client (unused until the account is unblocked) |
 
 ## Invariants — break these and highlights land on the wrong words

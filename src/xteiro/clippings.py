@@ -25,7 +25,7 @@ from tempfile import NamedTemporaryFile
 
 import pymupdf
 
-from . import config
+from . import config, telemetry
 from .storage import exclusive
 from .zotero import Zotero, open_revision, source_pdf
 TITLE_MAX = 48  # CLIPPING_CHAPTER_TITLE_MAX in src/ClippingStore.h
@@ -265,6 +265,15 @@ def _matching_key(page, target, texts: set[str], annotations: list[dict]) -> str
 
 def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print, *, strict=False) -> list[str]:
     """Return newly created or linked keys. Persist each successful page before continuing."""
+    with telemetry.span("xteiro.clippings.import", {"zotero.attachment": prov.get("zotero_attachment"),
+                                                    "xteiro.clippings": len(clips), "xteiro.apply": apply}) as s:
+        keys = _import_clips(prov, clips, apply, log, strict)
+        s.set_attribute("xteiro.annotations", len(keys))
+        telemetry.ANNOTATIONS.add(len(keys), {"mode": "apply" if apply else "dry_run"})
+        return keys
+
+
+def _import_clips(prov: dict, clips: list[Clip], apply: bool, log, strict) -> list[str]:
     with ledger_lock(prov):
         z = Zotero(config.get())
         if apply:

@@ -9,6 +9,11 @@ services:
     env_file: .env
     environment:
       XTEIRO_DATA_DIR: /data
+      # No collector here: keep text logs and don't try to export telemetry.
+      # To send to one, set OTEL_EXPORTER_OTLP_ENDPOINT and remove the two "none"s.
+      XTEIRO_LOG_FORMAT: text
+      OTEL_TRACES_EXPORTER: none
+      OTEL_METRICS_EXPORTER: none
     volumes:
       - ./data:/data
       # Optional: if this host has a synced copy of Zotero storage (e.g. a WebDAV
