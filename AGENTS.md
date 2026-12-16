@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repo. Human-facing docs: `README.md` (what it does, setup, status), `docs/` (deploy, first-day hardware checklist, sync audit, upstream simulator patches), `tests/README.md`, `tools/SIMULATOR.md`.
+Guidance for coding agents working in this repo. Human-facing docs: `README.md` (what it does, setup, status), `docs/` (deploy, first-day hardware checklist, sync audit, upstream simulator patches, extraction QA status in `EXTRACTION-QA.md`), `tests/README.md`, `tools/SIMULATOR.md`.
 
 ## What this is
 

@@ -84,6 +84,17 @@ Dry-run clips and eligible live clips from older databases appear as `held`. To 
 - **`library.py`** keeps the library in step with the tag/collection and handles finishing and reading progress.
 - Zotero writes: with a Web API key, highlights are created with the exact rectangles; with the local desktop API (read-only), via `zotero-cli`, which places them by searching the page text.
 
+## Upgrading (December 2026: builder 15, BookOrbit)
+
+Extraction changed (whole captions, figures as one image, better paragraph and reference breaks; see [EXTRACTION-QA](docs/EXTRACTION-QA.md)), so every book rebuilds once. To move over:
+
+1. On the device, run **Sync Progress** on each book you've highlighted, so those highlights reach the server first. Old builds' provenance is kept, so they still map correctly afterwards.
+2. Restart `xteiro serve` (or redeploy the container) so it runs the new code.
+3. `xteiro pull` (or wait for `--pull-every`) rebuilds everything.
+4. Re-download the books from OPDS. A rebuilt EPUB is a new file, so expect to jump back to your place once.
+
+**Why BookOrbit:** CrossNext 2.1.0's BookOrbit setting is a KOReader-style progress client that can sync automatically on sleep and wake, which CrossPoint Sync can't. xteiro now answers it under `/api/v1/koreader` from the same progress store, so reading progress and "finished" reach Zotero without opening the sync menu. Highlights still need **Sync Progress** per book (BookOrbit doesn't carry them). Setup: [first-day checklist](docs/FIRST-DAY.md) step 3a. Use `http://` in both sync URLs: an `https://` URL makes the device attempt TLS against a plain-HTTP server, which shows up in the server log as garbled `400` lines.
+
 ## Status (2026-11-26)
 
 The reliability audit’s seven findings and the follow-up work on offline completion have implementations and regression tests. The latest runs passed 79 default tests, 105 corpus checks across 15 documents, and two CrossNext simulator tests. The restart tests use a fake Zotero backend. [Audit and verification record](docs/SYNC-AUDIT.md)
@@ -97,6 +108,7 @@ Known gaps:
 - Text inside images (trees, brace displays, glosses) can't be highlighted; it stays searchable via alt text.
 - Zotero → device highlights are less exact inside columned linguistic examples (a line-wide highlight can pull in a neighbouring word).
 - Front-matter detection is tuned on Taylor & Francis, Elsevier, Frontiers and Cambridge layouts; tag new oddities `xteiro-test`.
+- Extraction leftovers (equation-continuation paragraphs, unruled tables, a bold bullet read as a heading): [EXTRACTION-QA](docs/EXTRACTION-QA.md).
 - Deferred until the device arrives: a custom narrower Aporetic build.
 
 ## Firmware notes (CrossNext `manuelx900/CrossNext`, branch `xteink`)
