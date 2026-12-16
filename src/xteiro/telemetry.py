@@ -4,7 +4,8 @@ xteiro depends only on `opentelemetry-api`. With no SDK installed (laptop runs,
 tests) every call here is a no-op. The container installs the `otel` extra and
 starts under `opentelemetry-instrument`, which sets up the SDK and OTLP exporters
 from the OTEL_* environment variables and adds zero-code spans for httpx (Zotero
-Web API, Mistral), sqlite3 and threading.
+Web API, Mistral) and context propagation for threading (the `otel` extra installs
+only those two instrumentations; sqlite3 spans would be noise).
 
 The server is stdlib `http.server`, which OpenTelemetry can't instrument on its
 own, so request spans come from `request()` here.
