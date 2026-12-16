@@ -273,12 +273,35 @@ class Zotero:
         return m.group(1)
 
 
+def source_pdf(prov: dict, z: Zotero) -> bytes:
+    """Bytes of the PDF a build was made from. The path recorded in provenance is
+    only valid on the machine that built it (books built on a laptop, then served
+    from the homelab), so also try this machine's Zotero storage copy, the download
+    cache, and finally the Web API. A candidate is taken only if it matches the
+    build's fingerprint; if none does, the first one found is returned and the
+    caller's fingerprint check reports the change."""
+    cfg = config.get()
+    expected = prov.get("source_md5") or prov.get("attachment_md5")
+    att = prov["zotero_attachment"]
+    recorded = Path(prov["pdf"])
+    first = None
+    for p in dict.fromkeys((recorded, cfg.zotero_storage / att / recorded.name, cfg.pdfs / f"{att}.pdf")):
+        if p.is_file():
+            data = p.read_bytes()
+            if not expected or hashlib.md5(data).hexdigest() == expected:
+                return data
+            first = first if first is not None else data
+    if first is not None:
+        return first
+    return z.fetch_pdf(z.get(f"items/{att}")["data"]).read_bytes()
+
+
 def open_revision(prov: dict, z: Zotero) -> pymupdf.Document:
     """Open the exact PDF snapshot whose coordinates the EPUB records."""
     expected = prov.get("source_md5") or prov.get("attachment_md5")
     if not expected:
         raise ValueError("build has no PDF fingerprint; review the original PDF before importing")
-    data = Path(prov["pdf"]).read_bytes()
+    data = source_pdf(prov, z)
     if hashlib.md5(data).hexdigest() != expected:
         raise ValueError("source PDF has changed since this EPUB was built")
     target = z.get(f"items/{prov['zotero_attachment']}")["data"]

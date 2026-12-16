@@ -27,7 +27,7 @@ import pymupdf
 
 from . import config
 from .storage import exclusive
-from .zotero import Zotero, open_revision
+from .zotero import Zotero, open_revision, source_pdf
 TITLE_MAX = 48  # CLIPPING_CHAPTER_TITLE_MAX in src/ClippingStore.h
 
 
@@ -270,7 +270,7 @@ def import_clips(prov: dict, clips: list[Clip], apply: bool, log=print, *, stric
         if apply:
             pdf = open_revision(prov, z)
         else:
-            pdf = pymupdf.open(prov["pdf"])
+            pdf = pymupdf.open(stream=source_pdf(prov, z), filetype="pdf")
         with pdf:
             return _import_pages(prov, clips, apply, log, pdf, z, strict)
 

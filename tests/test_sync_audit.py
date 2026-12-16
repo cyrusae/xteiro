@@ -183,6 +183,16 @@ def test_revision_mismatch_blocks_writes(paper, change):
     remote.create_highlight.assert_not_called()
 
 
+def test_build_from_another_machine_finds_its_pdf(paper):
+    """Provenance built on the laptop records a laptop path; on the homelab the
+    same PDF is fetched (and fingerprint-checked) instead of failing the import."""
+    prov, remote, _ = paper
+    prov["pdf"] = "/Users/someone/Zotero/storage/ATT/paper.pdf"
+    assert clippings.import_clips(prov, [clip()], True) == ["NEW"]
+    remote.fetch_pdf.assert_called_once()
+    assert clippings.import_clips(prov, [clip(10, 15, "omega")], False) == []  # dry run reads it too
+
+
 def test_pull_keeps_reading_updates_from_another_process(data_dir, monkeypatch):
     import subprocess
     import sys
