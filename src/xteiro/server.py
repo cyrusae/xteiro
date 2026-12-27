@@ -278,6 +278,10 @@ class Handler(BaseHTTPRequestHandler):
         self._traced(self._put)
 
     def log_message(self, fmt, *args):
+        # Kubernetes probes hit /healthcheck every few seconds; logging them
+        # would bury everything else in Loki (they're untraced for the same reason)
+        if urlparse(getattr(self, "path", "") or "").path in telemetry.UNTRACED:
+            return
         log(f"{self.address_string()} {fmt % args}")
 
     def reply(self, status: int, body=None, ctype="application/json", extra: dict | None = None):

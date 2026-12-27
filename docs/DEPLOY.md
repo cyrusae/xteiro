@@ -63,7 +63,7 @@ Plain HTTP, intended for a trusted LAN. KOSync sends an MD5 of the password, and
 
 Stop the source server and any active pulls before copying the data directory. Preserve `cache/` (including archived builds, ledgers, the sync database, and pending receipts), `out/library/`, and any downloaded `pdfs/`. Start the destination with the same Zotero library and review its finish and deletion settings before enabling writes. Pending work resumes under the destination settings.
 
-Archived provenance records the absolute PDF path. To keep an existing reader copy usable, make the same PDF bytes available at that path inside the destination runtime, for example through a read-only bind mount. If the paths must change, run `docker compose run --rm xteiro pull --force` and download the rebuilt EPUBs. A normal pull can skip an existing EPUB when its stored metadata is current. A forced rebuild creates provenance for the new build. Old reader copies still need their matching archived provenance and PDF.
+Archived provenance records the absolute path of the PDF each book was built from, which won't exist on the new machine. That's fine: highlight import looks for the same PDF in the destination's Zotero storage copy, then its download cache, then fetches it through the Web API, and accepts it only if its MD5 matches the build's fingerprint (`zotero.source_pdf`). So don't force a rebuild after moving: existing reader copies keep mapping as long as `cache/` came along. A rebuild is only needed if the PDF in Zotero has changed since the book was built.
 
 ## Kubernetes and telemetry
 
@@ -97,7 +97,7 @@ No metric carries a document hash or item key; those go on spans.
 
 ### Alerts worth having
 
-- **Pulls stopped:** `time() - xteiro_pull_last_success_seconds > 3600` with `--pull-every 15` (about four missed pulls). It has no series until the first successful pull after a restart.
+- **Pulls stopped:** `time() - xteiro_pull_last_success_seconds > 3600` with `--pull-every 15` (about four missed pulls). The gauge has no series until the first successful pull after a restart, so pair it with `absent(xteiro_pull_last_success_seconds{job="xteiro"})` for an hour, which also covers the server being down. The infra repo's `apps/xteiro/prometheusrule.yaml` has both.
 - **Sync writes stuck:** `xteiro_receipts{state="retrying"} > 0` for an hour. Highlights from books xteiro didn't build are `unmatched`, not `retrying`, so they don't fire this.
 
 ### Manifest notes

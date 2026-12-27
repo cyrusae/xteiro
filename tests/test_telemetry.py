@@ -145,3 +145,15 @@ def test_gauges_report_receipts_and_pull(data_dir):
     server.STATUS["last_pull"] = 1234.0
     assert server._receipt_counts() == {"pending": 0, "retrying": 0, "held": 0, "applied": 0, "unmatched": 0}
     assert [p.value for p in _points("xteiro.pull.last_success")] == [1234.0]
+
+
+def test_probe_requests_are_not_logged(srv, monkeypatch):  # noqa: F811
+    from xteiro import server
+
+    lines = []
+    monkeypatch.setattr(server, "log", lambda msg, level="info": lines.append(msg))
+    base, _ = srv
+    req(f"{base}/healthcheck")
+    req(f"{base}/status")
+    assert not any("/healthcheck" in l for l in lines), lines
+    assert any("/status" in l for l in lines), lines
