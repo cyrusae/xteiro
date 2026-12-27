@@ -346,7 +346,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/status":
             return self.reply(200, {**STATUS, "library": len(library.load_state()), "apply": self.apply})
         if url.path == "/users/auth":
-            return self.kosync_user() and self.reply(200, {"authorized": "OK"})
+            # BookOrbit accepts the login only if its own username comes back
+            return (u := self.kosync_user()) and self.reply(200, {"authorized": "OK", "username": u})
         if url.path.startswith("/opds") and not url.path.startswith("/opds/books/"):
             return self.basic_ok() and self.opds(url.path.rstrip("/") or "/opds", q)
         if m := re.fullmatch(r"/opds/books/([A-Z0-9]{8})\.epub", url.path):
