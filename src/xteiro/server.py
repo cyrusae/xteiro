@@ -51,6 +51,8 @@ create table if not exists meta (k text primary key, v text);
 """
 STATUS = {"started": time.time(), "last_pull": None, "last_pull_summary": None, "last_pull_error": None,
           "pulling": False, "last_sync": None}
+NO_BUILD = "no matching EPUB build"
+_checked_builds: set | None = None  # build records on disk when unmatched receipts were last looked up
 PULLING = threading.Lock()  # one pull at a time in this process (library.pull also locks across processes)
 
 
@@ -109,6 +111,44 @@ def _queue_reading(con, item, kind, document, percentage, accepted_at):
     con.execute("insert into receipts(revision,state) values (?,'pending')", (revision,))
 
 
+class UnknownBook(Exception):
+    """A highlight from a book xteiro didn't build, so it has no PDF in Zotero."""
+
+
+def _recognized_before(con, document) -> bool:
+    """Only a book matched to a build gets applied receipts or Zotero-origin clips."""
+    return con.execute("select 1 from clippings left join receipts using(revision) "
+                       "where document=? and (state='applied' or id like ?) limit 1",
+                       (document, push.ID_PREFIX + "%")).fetchone() is not None
+
+
+def _recheck_unmatched(con):
+    """Give receipts with no matching build another look when the build records change
+    (and once after startup): a build can be written or copied in after its highlights."""
+    global _checked_builds
+    cache = config.get().cache
+    # Listed before the lookups, so a record landing during them causes another pass.
+    records = {(str(p), (st := p.stat()).st_mtime_ns, st.st_size)
+               for pattern in ("*/provenance.json", "*/builds/*.json") for p in cache.glob(pattern)}
+    if records == _checked_builds:
+        return
+    for (document,) in con.execute("select distinct document from clippings join receipts using(revision) "
+                                   "where state='unmatched'").fetchall():
+        try:
+            matched = provenance_for_doc(document) is not None
+        except Exception:  # unreadable, perhaps half-written: a normal retry will settle or report it
+            matched = True
+        if matched:
+            with con:
+                con.execute("""update receipts set state='pending', attempts=0, retry_at=0, error=null
+                               where state='unmatched' and revision in
+                               (select revision from clippings where document=?)""", (document,))
+    with con:
+        # Don't wait out the backoff. This also settles what older versions left retrying.
+        con.execute("update receipts set retry_at=0 where state='pending' and error=?", (NO_BUILD,))
+    _checked_builds = records
+
+
 def _apply_receipt(con, revision):
     reading = con.execute("select item,kind,percentage,accepted_at from reading_jobs where revision=?",
                           (revision,)).fetchone()
@@ -125,7 +165,8 @@ def _apply_receipt(con, revision):
     document, cid, deleted, item = row
     prov = provenance_for_doc(document)
     if prov is None:
-        raise ValueError("no matching EPUB build")
+        # A book recognized before has lost its build record: keep retrying, and alert.
+        raise (ValueError if _recognized_before(con, document) else UnknownBook)(NO_BUILD)
     if deleted:
         if config.get().device_deletes != "delete":
             raise ValueError("device deletion disabled by current configuration")
@@ -137,6 +178,7 @@ def _apply_receipt(con, revision):
 def process_receipts():
     """Apply due revisions. Keep network requests outside transactions on the sync database."""
     with exclusive(config.get().cache / ".receipt-worker.lock"), closing(db()) as con:
+        _recheck_unmatched(con)
         revisions = con.execute("select revision,attempts from receipts where state='pending' and retry_at<=? "
                                 "order by revision", (int(time.time()),)).fetchall()
         for revision, attempts in revisions:
@@ -146,6 +188,13 @@ def process_receipts():
                                                    "xteiro.receipt.attempt": attempts + 1}, root=True) as span:
                 try:
                     _apply_receipt(con, revision)
+                except UnknownBook as exc:
+                    with con:
+                        con.execute("update receipts set state='unmatched', attempts=attempts+1, retry_at=0, "
+                                    "error=? where revision=?", (str(exc), revision))
+                    span.set_attribute("xteiro.receipt.outcome", "unmatched")
+                    telemetry.RECEIPTS.add(1, {"kind": kind, "outcome": "unmatched"})
+                    log(f"sync receipt {revision}: not a book xteiro built; saved, not sent to Zotero")
                 except Exception as exc:
                     delay = min(3600, 30 * 2 ** min(attempts, 7))
                     with con:
@@ -715,7 +764,7 @@ def _receipt_counts() -> dict:
         counts = {state: n for state, n in con.execute("select state, count(*) from receipts group by state")}
         counts["retrying"] = con.execute(
             "select count(*) from receipts where state='pending' and attempts>0").fetchone()[0]
-    return {k: counts.get(k, 0) for k in ("pending", "retrying", "held", "applied")}
+    return {k: counts.get(k, 0) for k in ("pending", "retrying", "held", "applied", "unmatched")}
 
 
 def register_gauges() -> None:
@@ -726,7 +775,8 @@ def register_gauges() -> None:
     telemetry.gauge("xteiro.library.books", lambda: len(library.load_state()), unit="{book}",
                     description="Books in the catalog")
     telemetry.gauge("xteiro.receipts", _receipt_counts, unit="{receipt}",
-                    description="Sync receipts by state; retrying = pending after a failed attempt")
+                    description="Sync receipts by state; retrying = pending after a failed attempt, "
+                                "unmatched = not from a book xteiro built")
 
 
 def serve(host: str, port: int, apply: bool, pull_every: float | None) -> None:
