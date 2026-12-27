@@ -143,7 +143,7 @@ def test_gauges_report_receipts_and_pull(data_dir):
 
     server.register_gauges()
     server.STATUS["last_pull"] = 1234.0
-    assert server._receipt_counts() == {"pending": 0, "retrying": 0, "held": 0, "applied": 0}
+    assert server._receipt_counts() == {"pending": 0, "retrying": 0, "held": 0, "applied": 0, "unmatched": 0}
     assert [p.value for p in _points("xteiro.pull.last_success")] == [1234.0]
 
 

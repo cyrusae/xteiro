@@ -89,7 +89,7 @@ The image is ready for a cluster with an OpenTelemetry collector. It starts unde
   - `http_server_request_duration_seconds` by method, route, status
   - `xteiro_pull_duration_seconds` by trigger and outcome; `xteiro_pull_items_total` by result
   - `xteiro_build_duration_seconds` by outcome
-  - `xteiro_receipts_processed_total` by kind and outcome; `xteiro_receipts` by state (pending, retrying, held, applied)
+  - `xteiro_receipts_processed_total` by kind and outcome; `xteiro_receipts` by state (pending, retrying, held, applied, unmatched)
   - `xteiro_clippings_received_total` by kind; `xteiro_annotations_written_total` by mode
   - `xteiro_pull_last_success_seconds` (Unix time) and `xteiro_library_books`
 
@@ -98,7 +98,7 @@ No metric carries a document hash or item key; those go on spans.
 ### Alerts worth having
 
 - **Pulls stopped:** `time() - xteiro_pull_last_success_seconds > 3600` with `--pull-every 15` (about four missed pulls). The gauge has no series until the first successful pull after a restart, so pair it with `absent(xteiro_pull_last_success_seconds{job="xteiro"})` for an hour, which also covers the server being down. The infra repo's `apps/xteiro/prometheusrule.yaml` has both.
-- **Sync writes stuck:** `xteiro_receipts{state="retrying"} > 0` for an hour.
+- **Sync writes stuck:** `xteiro_receipts{state="retrying"} > 0` for an hour. Highlights from books xteiro didn't build are `unmatched`, not `retrying`, so they don't fire this.
 
 ### Manifest notes
 

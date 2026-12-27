@@ -70,6 +70,8 @@ The reader can disconnect as soon as xteiro acknowledges the upload. In apply mo
 
 For a cataloged book, the server also saves progress and finish work before acknowledging an apply-mode sync. A newer percentage replaces the pending percentage for the same Zotero item. An accepted finish has its own receipt, so opening an earlier page cannot cancel it. If a finish removes the book from the catalog while its progress field is still pending, the worker can finish that write without adding the book back. Progress-field dates use the time of the upload. The worker uses the current Zotero settings when it retries.
 
+Highlights from a book xteiro didn't build (a regular ebook on the same device) have no PDF in Zotero to go to. They stay in the sync database, so other devices still get them, and their receipts show as `unmatched`: not retried, and not an error. The worker looks at them again when it starts and whenever a build record is added or changed, and queues them if their book now has one. If xteiro has recognized the book before, a missing build record is a real fault and the receipt keeps retrying.
+
 Dry-run clips and eligible live clips from older databases appear as `held`. To queue those clips, inspect the receipts for the document, then run `xteiro receipts DOCUMENT --apply-held`. Dry-run reading updates and pre-upgrade progress snapshots have no replayable progress or finish receipt. Historical deletions are excluded from migration because their original deletion policy is unknown. A subsequent device revision supersedes the previous receipt.
 
 ## How it works

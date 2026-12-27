@@ -32,6 +32,7 @@ def srv(data_dir, monkeypatch):
                            "built": "2026-11-01T00:00:00Z", "added": f"2026-11-{1 + i % 28:02d}T00:00:00Z",
                            "abstract": "about metaphors" if i == 3 else ""}
              for i in range(45)}
+    monkeypatch.setattr(server, "_checked_builds", None)  # as after a server start
     config.get().library_dir.mkdir(parents=True)
     (config.get().library_dir / "p3.epub").write_bytes(b"PK fake epub")
     library.save_state(state)
@@ -74,11 +75,13 @@ def test_kosync_progress_roundtrip(srv):
 
 
 def test_bookorbit_prefix_speaks_kosync(srv):
-    """CrossNext's BookOrbit sync (on sleep/wake) uses KOSync under /api/v1/koreader
-    and needs an empty object, not 204, for a book with no progress yet."""
+    """CrossNext's BookOrbit sync (on sleep/wake) uses KOSync under /api/v1/koreader. It
+    needs its username back from the login, and an empty object, not 204, for a book with
+    no progress yet (CrossNext 2.1.0, lib/KOReaderSync/KOReaderSyncClient.cpp)."""
     base, calls = srv
     orbit = f"{base}/api/v1/koreader"
-    assert req(f"{orbit}/users/auth")[0] == 200
+    st, raw, _ = req(f"{orbit}/users/auth")
+    assert st == 200 and j(raw) == {"authorized": "OK", "username": "u"}
     st, raw, _ = req(f"{orbit}/syncs/progress/{DOC}?position_kinds=locator,percentage")
     assert st == 200 and j(raw) == {}
     assert req(f"{orbit}/syncs/progress", "PUT", {"document": DOC, "progress": "/body/p[5]", "percentage": 0.25,
@@ -86,6 +89,7 @@ def test_bookorbit_prefix_speaks_kosync(srv):
     st, raw, _ = req(f"{orbit}/syncs/progress/{DOC}")
     got = j(raw)
     assert st == 200 and got["document"] == DOC and got["progress"] == "/body/p[5]" and got["percentage"] == 0.25
+    assert got["device_id"] == "x4-ab"  # with the position, how the device confirms its own upload
     assert req(f"{base}/syncs/progress/{DOC}")[0] == 200  # same store as CrossPoint Sync
     assert req(f"{base}/api/v1/server-identity")[0] == 404  # legacy server: still syncs
 
@@ -312,3 +316,129 @@ def test_dry_run_finish_creates_no_replayable_reading_work(srv):
     library.save_state({"ITEM0001": {"title": "Paper"}})
     assert req(f"{base}/syncs/progress", "PUT", {"document": DOC, "percentage": 1})[0] == 200
     assert server.receipts(DOC, apply_held=True) == []
+
+
+EBOOK = "e" * 32  # a regular ebook on the same device: no build record
+
+
+@pytest.fixture
+def sync(srv, monkeypatch):
+    """An apply-mode server with real build-record lookups; imports and deletes are recorded."""
+    from contextlib import closing
+    from types import SimpleNamespace
+    from xteiro import clippings, config, server
+
+    monkeypatch.setenv("XTEIRO_DEVICE_DELETES", "delete")
+    config.get.cache_clear()
+    monkeypatch.setattr(server.Handler, "apply", True)
+    monkeypatch.setattr(server, "provenance_for_doc", clippings.provenance_for_doc)
+    s = SimpleNamespace(calls=[], fail=None, url=f"{srv[0]}/api/v1/clippings", process=server.process_receipts)
+
+    def importer(prov, clips, apply, log=print, strict=False):
+        if s.fail:
+            raise RuntimeError(s.fail)
+        s.calls.extend(("import", c.id) for c in clips)
+
+    monkeypatch.setattr(server, "import_clips", importer)
+    monkeypatch.setattr(server, "forget_device_clip", lambda prov, cid, *a, **kw: s.calls.append(("forget", cid)))
+
+    def put(*ids, document=EBOOK, **extra):
+        items = [{"id": i, "spine": 1, "start_offset": 0, "end_offset": 4, "text": "text", **extra} for i in ids]
+        assert req(f"{s.url}/{document}", "PUT", {"items": items})[0] == 200
+
+    def record(text='{"zotero_item": "ITEM0001", "zotero_attachment": "ATT00001"}', document=EBOOK):
+        path = config.get().cache / "ATT00001" / "builds" / f"{document}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def sql(statement, *args):
+        with closing(server.db()) as con, con:
+            con.execute(statement, args)
+
+    s.put, s.record, s.sql, s.counts = put, record, sql, server._receipt_counts
+    s.rows = lambda document=EBOOK: {r["id"]: r for r in server.receipts(document)}
+    s.states = lambda document=EBOOK: {cid: r["state"] for cid, r in s.rows(document).items()}
+    return s
+
+
+def test_highlights_from_other_ebooks_settle_until_a_build_appears(sync):
+    sync.put("a", "b")
+    sync.process()
+    before = sync.rows()
+    assert {r["state"] for r in before.values()} == {"unmatched"}
+    assert before["a"]["error"] == "no matching EPUB build"
+    assert sync.counts() == {"pending": 0, "retrying": 0, "held": 0, "applied": 0, "unmatched": 2}
+    sync.process()
+    assert sync.rows() == before  # not tried again
+    st, raw, _ = req(f"{sync.url}/{EBOOK}")
+    assert {i["id"] for i in j(raw)["items"]} == {"a", "b"}  # still saved, and still served to devices
+
+    sync.put("b", deleted=1)
+    sync.process()
+    assert sync.states() == {"a": "unmatched", "b": "unmatched"}
+
+    sync.record(document="f" * 32)  # some other book is built
+    sync.process()
+    assert sync.states() == {"a": "unmatched", "b": "unmatched"} and sync.calls == []
+    sync.record()
+    sync.process()
+    assert sync.states() == {"a": "applied", "b": "applied"}
+    assert sync.calls == [("import", "a"), ("forget", "b")]
+
+
+def test_receipts_left_retrying_by_older_versions_settle_at_startup(sync):
+    sync.put("old", "outage")
+    sync.sql("update receipts set attempts=8, retry_at=4000000000, error='no matching EPUB build'")
+    sync.sql("update receipts set error='Zotero down' where revision=?", sync.rows()["outage"]["revision"])
+    sync.process()
+    assert sync.states() == {"old": "unmatched", "outage": "pending"}  # other failures keep their backoff
+    assert sync.rows()["outage"]["attempts"] == 8
+
+
+def test_lost_build_record_of_a_known_book_still_alerts(sync):
+    path = sync.record()
+    sync.put("a")
+    sync.process()
+    assert sync.states() == {"a": "applied"}
+    path.unlink()
+    sync.put("b")
+    sync.process()
+    assert sync.states()["b"] == "pending" and sync.counts()["retrying"] == 1
+    sync.record()  # restored: applied on the next pass, without waiting out the backoff
+    sync.process()
+    assert sync.states() == {"a": "applied", "b": "applied"}
+
+
+def test_zotero_failure_and_unreadable_record_still_retry(sync):
+    sync.put("a")
+    sync.process()
+    assert sync.states() == {"a": "unmatched"}
+    sync.record("{")  # caught half-written
+    sync.process()
+    assert sync.states() == {"a": "pending"} and sync.counts()["retrying"] == 1
+    sync.record()
+    sync.fail = "Zotero down"
+    sync.sql("update receipts set retry_at=0")
+    sync.process()
+    assert sync.states() == {"a": "pending"} and sync.rows()["a"]["error"] == "Zotero down"
+    sync.fail = None
+    sync.sql("update receipts set retry_at=0")
+    sync.process()
+    assert sync.states() == {"a": "applied"}
+
+
+def test_build_landing_while_its_highlight_is_checked(sync, monkeypatch):
+    from xteiro import clippings, server
+
+    def lookup(document):
+        monkeypatch.setattr(server, "provenance_for_doc", clippings.provenance_for_doc)
+        sync.record()  # written just after this lookup missed it
+        return None
+
+    sync.put("a")
+    monkeypatch.setattr(server, "provenance_for_doc", lookup)
+    sync.process()
+    assert sync.states() == {"a": "unmatched"}
+    sync.process()
+    assert sync.states() == {"a": "applied"} and sync.calls == [("import", "a")]
